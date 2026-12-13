@@ -220,8 +220,8 @@ static bool launch_with_argv(const launcher_application *application,
 					  name, application->desktop_file,
 					  target, &target_consumed);
 		}
-		/* Target with no field code anywhere in Exec (e.g. a
-		 * Helium entry stripped of %U): append it as its own
+		/* Target with no field code anywhere in Exec (e.g. an
+		 * entry stripped of %U): append it as its own
 		 * argument instead of silently dropping it. This is
 		 * argv-only, never a shell string. */
 		if (ok && target != NULL && !target_consumed) {

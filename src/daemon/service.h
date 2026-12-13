@@ -16,14 +16,10 @@
  * threads, exactly as in tools/launcher_cli.c (whose reload
  * pattern this follows).
  *
- * Google activation never uses xdg-open / the default browser:
- * it locates the "helium.desktop" record through the normal
- * application discovery and launches it with the Google URL as
- * the launch target (%U expansion, or an appended argv element
- * when the entry has no URI code). Only when no usable Helium
- * desktop entry exists does it fall back to spawning
- * "helium-browser" then "helium" directly with the URL as a
- * separate argv element. The URL is never part of a shell string.
+ * Google activation opens the built Google URL with the system
+ * default browser via launcher_web_open_url() (xdg-open,
+ * posix_spawnp, argv only, http(s)-validated). The URL is never
+ * part of a shell string.
  */
 typedef struct launcher_daemon_service launcher_daemon_service;
 
@@ -33,9 +29,6 @@ typedef struct {
 	size_t root_count;
 	const char *const *application_dirs; /* NULL/0 -> standard XDG */
 	size_t application_dir_count;
-	/* Overrides for tests: desktop ID treated as the Helium entry
-	 * (default "helium.desktop"). */
-	const char *helium_desktop_id;
 } launcher_daemon_service_config;
 
 launcher_daemon_service *launcher_daemon_service_create(

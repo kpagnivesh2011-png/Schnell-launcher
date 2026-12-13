@@ -77,7 +77,6 @@ struct launcher_daemon_service {
 	size_t root_count;
 	char **application_dirs;
 	size_t application_dir_count;
-	char *helium_desktop_id;
 
 	uint64_t loaded_generation;
 	bool has_loaded_generation;
@@ -305,35 +304,6 @@ static bool open_with_default_app(const char *path)
 	char *const argv[] = {(char *)"xdg-open", (char *)path, NULL};
 
 	return spawn_argv0("xdg-open", argv);
-}
-
-/* Helium-only Google launch. Returns false only when every Helium
- * avenue failed; never falls back to a different browser. */
-static bool launch_helium_url(launcher_daemon_service *service,
-			      const char *url)
-{
-	const launcher_application *record =
-		launcher_applications_find(service->apps,
-					   service->helium_desktop_id);
-
-	if (record != NULL && record->available &&
-	    launcher_application_launch(record, url, NULL)) {
-		return true;
-	}
-	{
-		char *const argv_browser[] = {(char *)"helium-browser",
-					      (char *)url, NULL};
-		char *const argv_plain[] = {(char *)"helium", (char *)url,
-					    NULL};
-
-		if (spawn_argv0("helium-browser", argv_browser)) {
-			return true;
-		}
-		if (spawn_argv0("helium", argv_plain)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 static char *build_google_url_alloc(const char *term)
@@ -1647,14 +1617,6 @@ launcher_daemon_service *launcher_daemon_service_create(
 			goto fail;
 		}
 	}
-	service->helium_desktop_id =
-		launcher_strdup(config->helium_desktop_id != NULL
-					? config->helium_desktop_id
-					: "helium.desktop");
-	if (service->helium_desktop_id == NULL) {
-		goto fail;
-	}
-
 	memset(&index_config, 0, sizeof(index_config));
 	index_config.db_path = service->db_path;
 	index_config.scan = launcher_scan_config_default();
@@ -1761,7 +1723,6 @@ void launcher_daemon_service_destroy(launcher_daemon_service *service)
 	free_string_list(service->roots, service->root_count);
 	free_string_list(service->application_dirs,
 			 service->application_dir_count);
-	free(service->helium_desktop_id);
 	if (service->notify_fd >= 0) {
 		close(service->notify_fd);
 	}
@@ -2193,12 +2154,12 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 					      "cannot build search URL",
 					      out_error);
 		}
-		ok = launch_helium_url(service, url);
+		ok = launcher_web_open_url(url);
 		if (!ok) {
 			free(url);
 			return activate_error(
 				out_message, LAUNCHER_IPC_ERR_LAUNCH,
-				"Helium is not available", out_error);
+				"failed to open default browser", out_error);
 		}
 		*out_payload = url;
 		return 1;

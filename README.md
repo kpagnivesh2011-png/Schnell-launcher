@@ -10,7 +10,7 @@ index/applications/engine and serves the `schnell` Wayland client
 over a versioned Unix-socket IPC protocol (`include/launcher/ipc.h`).
 The UI is a single rectangle — input on top, live results beneath —
 keyboard-only, updating after every character. Google activation
-opens Helium specifically (never the default browser).
+opens in the system default browser.
 
 ## Why choose Schnell
 
@@ -29,7 +29,7 @@ medians from the same study plus current re-measurements.
 | Native indexed file search | **yes** — 100k entries: rare/absent ~3 ms, broad ~23 ms, common-token ~104–120 ms | no (external `find`/dmenu only) | no (cwd filebrowser listing only) |
 | Ranking sanity | `code` → T3 Code first, `terminal` → kitty/Foot first, `calculator`/`foot` → the app first (token-aware tiers) | not measured (lists not read back) | not measured (lists not read back) |
 | Cold-start honesty | partial results are labelled partial while indexing (`indexing…` hint); ready only when the catalogue is complete | renders its filtered list in the first frame | renders its filtered list in the first frame |
-| Calculator + web fallback | built in (Google via Helium only, never the default browser) | no | no |
+| Calculator + web fallback | built in (Google search in the default browser) | no | no |
 | Memory while open | GUI ~11 MB RSS + daemon 16 MB PSS at ~17k entries (daemon grows with catalogue: ~54 MB RSS at 101k) | 25 MB PSS, single process | 38 MB PSS, single process |
 | Idle CPU | negligible (<0.3% of one core) | 0.00% | ~1% of one core |
 
@@ -201,10 +201,9 @@ exact/prefix-tier match exists, always ranked after local results
 (with a reserved top-K slot so a full list of weak matches can't
 crowd it out). A leading `?` forces the web result to the front for
 the stripped term (locals still search the stripped term below it).
-`launcher_web_open_url` (used by the CLI harness) opens the system
-browser via `xdg-open` (`posix_spawnp`, argv only); the GUI daemon
-deliberately does **not** use it for Google activation — see the
-Helium flow under "Daemon and IPC" above. Covered by
+`launcher_web_open_url` opens the system browser via `xdg-open`
+(`posix_spawnp`, argv only) and is used for Google activation by
+both the CLI harness and the daemon. Covered by
 `tests/test_web.c`.
 
 ## Daemon and IPC (`src/daemon/`, `src/common/ipc_frame.c`, `src/client/ipc_client.c`)
@@ -226,20 +225,16 @@ display-ready title/subtitle, action text), ACTIVATE → ACK/ERROR,
 PING → STATUS. Activation is dispatched **on the daemon** against
 its own cached last-results (apps via `launcher_application_launch`,
 files via `posix_spawnp xdg-open` argv, calculator ACKs the exact
-formatted value for the UI to copy, web via Helium — see below);
+formatted value for the UI to copy, web via the default browser (xdg-open) — see below);
 stale or unknown activations get an ERROR reply.
 
-Google activation never uses the default browser or `xdg-open`: the
-daemon looks up the `helium.desktop` record from normal XDG
-discovery and launches it through `launcher_application_launch` with
-the Google URL as target (`%U` expansion — or, when the entry has no
-URI field code, the URL appended as its own argv element). With no
-usable Helium entry it spawns `helium-browser`, then `helium`, with
-the URL as a separate argv element. The URL is never part of a shell
-string, and nothing is opened while typing. Covered by
-`tests/test_ipc.c` (fake `.desktop` entries whose Exec is a capture
-script, fake `xdg-open`/`helium-browser` on PATH, socket-permission
-and malformed-frame checks, stale-generation rejection).
+Google activation opens the built URL in the system default
+browser: the daemon calls `launcher_web_open_url` (`xdg-open` via
+`posix_spawnp`, argv only, http(s)-validated). The URL is never part
+of a shell string, and nothing is opened while typing. Covered by
+`tests/test_ipc.c` (fake `xdg-open` capture script on PATH,
+socket-permission and malformed-frame checks, stale-generation
+rejection, and empty-PATH activation failure).
 
 ## Wayland UI (`schnell`, `src/client/`, `src/ui/`)
 
@@ -269,8 +264,8 @@ calculator activation offers the formatted value as
 `text/plain;charset=utf-8` before closing. Note: on niri the
 selection is dropped when this short-lived client exits (the old
 clipboard content returns); the exact value is also printed to
-stderr so it is never lost. Activation failures (e.g. Helium
-missing) are reported on stderr and the UI **stays open** so another
+stderr so it is never lost. Activation failures (e.g. no
+browser available) are reported on stderr and the UI **stays open** so another
 result can be chosen. The Wayland event loop polls the display fd,
 the IPC socket fd and any clipboard-paste pipe together and never
 blocks on the daemon; auto-repeat is synthesized from

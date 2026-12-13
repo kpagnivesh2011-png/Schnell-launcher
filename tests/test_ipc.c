@@ -3,9 +3,9 @@
  * daemon-service + IPC client integration run over a real Unix
  * socket in-process (server thread + client endpoint). Covers
  * queries per character (generation switching), application /
- * file / calculator / web activation, Helium-specific Google
- * activation (desktop entry with %U, without any URI code, and
- * the helium-browser PATH fallback), stale-generation rejection,
+ * file / calculator / web activation (default-browser Google
+ * activation via xdg-open, success and empty-PATH failure),
+ * stale-generation rejection,
  * PING/STATUS, socket permissions and malformed frames.
  * Activation targets are fake capture scripts, never real
  * applications or browsers.
@@ -1117,7 +1117,7 @@ int main(void)
 
 	test_frame_codec();
 
-	/* ---- Phase 1: full integration with %U Helium entry ---- */
+	/* ---- Phase 1: full integration ---- */
 	CHECK(phase_start(&ph, tmp_root, 1, "%U", true, NULL));
 	if (ph.service == NULL || ph.client == NULL) {
 		fprintf(stderr, "phase1 startup failed\n");
@@ -1351,7 +1351,7 @@ int main(void)
 		}
 	}
 
-	/* Google via Helium desktop entry (%U expansion). */
+	/* Google via the default browser (fake xdg-open on PATH). */
 	index = query_until(&ph, "?hello world", LAUNCHER_RESULT_WEB,
 			    "Search Google for", &results, &count, &gen, 5000);
 	CHECK(index >= 0);
@@ -1366,7 +1366,7 @@ int main(void)
 		free(payload);
 		payload = NULL;
 		CHECK(wait_file_contains(
-			ph.fx.helium_capture,
+			ph.fx.xdg_capture,
 			"https://www.google.com/search?q=hello%20world", 3000));
 	}
 	launcher_ipc_results_free(results, count);
@@ -1386,7 +1386,7 @@ int main(void)
 	phase_stop(&ph);
 	fixture_free(&ph);
 
-	/* ---- Phase 2: Helium entry without any URI code ---- */
+	/* ---- Phase 2: web activation (desktop entry present but unused) ---- */
 	CHECK(phase_start(&ph, tmp_root, 2, "", true, NULL));
 	if (ph.service != NULL && ph.client != NULL) {
 		index = query_until(&ph, "?appended url", LAUNCHER_RESULT_WEB,
@@ -1401,7 +1401,7 @@ int main(void)
 			free(payload);
 			payload = NULL;
 			CHECK(wait_file_contains(
-				ph.fx.helium_capture,
+				ph.fx.xdg_capture,
 				"https://www.google.com/search?q=appended%20url",
 				3000));
 		}
@@ -1412,7 +1412,7 @@ int main(void)
 	phase_stop(&ph);
 	fixture_free(&ph);
 
-	/* ---- Phase 3: no desktop entry, helium-browser on PATH ---- */
+	/* ---- Phase 3: no desktop entry, xdg-open on PATH ---- */
 	CHECK(phase_start(&ph, tmp_root, 3, NULL, false, NULL));
 	if (ph.service != NULL && ph.client != NULL) {
 		index = query_until(&ph, "?fallbackcheck",
@@ -1427,7 +1427,7 @@ int main(void)
 			free(payload);
 			payload = NULL;
 			CHECK(wait_file_contains(
-				ph.fx.helium_bin_capture,
+				ph.fx.xdg_capture,
 				"https://www.google.com/search?q=fallbackcheck",
 				3000));
 		}
@@ -1438,14 +1438,13 @@ int main(void)
 	phase_stop(&ph);
 	fixture_free(&ph);
 
-	/* ---- Phase 4: Helium nowhere (empty PATH) -> ERROR ---- */
+	/* ---- Phase 4: xdg-open nowhere (empty PATH) -> ERROR ---- */
 	{
 		char *empty_bin = path_join(tmp_root, "emptybin");
 
 		CHECK(empty_bin != NULL && make_dirs(empty_bin));
 		/* phase_start with a fixed PATH consisting only of the
-		 * empty dir: spawnp finds neither helium-browser nor
-		 * helium, and there is no desktop entry. */
+		 * empty dir: spawnp finds no xdg-open. */
 		CHECK(phase_start(&ph, tmp_root, 4, NULL, false, empty_bin));
 		free(empty_bin);
 	}
