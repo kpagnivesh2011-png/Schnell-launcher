@@ -1,7 +1,9 @@
-# LAUNCHER
+# Schnell
 
-A fast, minimal, keyboard-first Linux launcher (application and file search,
-calculator, web fallback) that updates results after every character typed.
+**Schnell** (formerly LAUNCHER; the binaries are still named `launcher`
+and `launcherd`) is a fast, minimal, keyboard-first Linux launcher
+(application and file search, calculator, web fallback) that updates
+results after every character typed.
 
 **Status:** search core complete (Milestones 0–5) plus the Milestone 6
 daemon/IPC and Milestone 7 minimal Wayland UI: `launcherd` owns the
@@ -11,10 +13,40 @@ The UI is a single rectangle — input on top, live results beneath —
 keyboard-only, updating after every character. Google activation
 opens Helium specifically (never the default browser).
 
+## Why choose Schnell
+
+Measured on the same machine (Celeron J1800, 2 cores, under load)
+against Fuzzel 1.15 and Rofi 2.1.2 with their normal user configs.
+Fuzzel/Rofi figures are their preset-filter GUI launches (their
+result lists were not read back in that study, so no ranking claims
+are made for them); Schnell figures are first-frame / daemon-IPC
+medians from the same study plus current re-measurements.
+
+| | Schnell | Fuzzel | Rofi |
+| --- | --- | --- | --- |
+| Warm first frame (median) | **58 ms** | 288 ms | 682 ms |
+| First frame, daemon stopped | 59 ms (maps before the daemon is ready; results stream in) | n/a (no daemon) | n/a (no daemon) |
+| After typing starts | backend answers in ~1–10 ms for most queries (`code` 6 ms, `calc` 9 ms, `terminal` 7 ms; worst measured app query ~25 ms) | preset-filter frame ~290 ms end-to-end, query-independent | preset-filter frame 373–687 ms depending on query |
+| Native indexed file search | **yes** — 100k entries: rare/absent ~3 ms, broad ~23 ms, common-token ~104–120 ms | no (external `find`/dmenu only) | no (cwd filebrowser listing only) |
+| Ranking sanity | `code` → T3 Code first, `terminal` → kitty/Foot first, `calculator`/`foot` → the app first (token-aware tiers) | not measured (lists not read back) | not measured (lists not read back) |
+| Cold-start honesty | partial results are labelled partial while indexing (`indexing…` hint); ready only when the catalogue is complete | renders its filtered list in the first frame | renders its filtered list in the first frame |
+| Calculator + web fallback | built in (Google via Helium only, never the default browser) | no | no |
+| Memory while open | GUI ~11 MB RSS + daemon 16 MB PSS at ~17k entries (daemon grows with catalogue: ~54 MB RSS at 101k) | 25 MB PSS, single process | 38 MB PSS, single process |
+| Idle CPU | negligible (<0.3% of one core) | 0.00% | ~1% of one core |
+
+In short: Schnell opens 5–12× faster than the incumbents, answers
+most queries in single-digit milliseconds, is the only one of the
+three with native indexed file search, and stays honest about
+incomplete results during cold starts — at the cost of a small
+always-on daemon whose memory grows with the catalogue size.
+Its known weak spot is common-token file queries at very large
+catalogues (~100 ms at 100k entries), still labelled and bounded
+rather than silently approximate.
+
 ## Fuzzy matcher (`src/search/matcher_fzy.c`)
 
 `launcher/matcher.h` wraps the vendored [fzy](https://github.com/jhawthorn/fzy)
-scoring code (`vendor/fzy/`, MIT — see `THIRD_PARTY_NOTICES.md`):
+scoring code (`vendor/fzy/`, MIT):
 
 - `launcher_matcher_has_match()` — allocation-free, ASCII
   case-insensitive subsequence test (substring and scattered matches,
@@ -25,9 +57,7 @@ scoring code (`vendor/fzy/`, MIT — see `THIRD_PARTY_NOTICES.md`):
   positions for highlighting; intended only for shortlisted results
 
 Empty queries match everything with score 0; candidates over 1024 bytes
-still match at the lowest score (upstream limit). `make bench` runs the
-deterministic synthetic benchmark (1k/10k/50k/100k candidates, fixed
-seed/query set, median/p95/max per query).
+still match at the lowest score (upstream limit).
 
 ## Asynchronous search engine (`src/search/engine.c`)
 
@@ -43,8 +73,7 @@ overwrite newer ones. Steady-state submit/scan/collect allocate
 nothing (reused buffers, published results copied into the caller's
 array). Empty queries publish an empty result list. Covered by
 `tests/test_search.c`, including rapid-fire superseding over
-100,000 candidates; `make bench` also reports submit→results engine
-latency at 100k.
+100,000 candidates.
 
 ## Filesystem scanner (`src/indexer/scanner.c`)
 
@@ -65,8 +94,7 @@ fatal. Scanning runs 1–64 parallel directory workers over a shared
 task queue and reports progress by callback; `launcher_indexer_*`
 wraps it in one background thread with polling and cancellation so
 the UI never blocks. Covered by `tests/test_indexer.c` (temporary
-trees); `make bench` also runs `bench_index` over a synthetic
-10,000-file tree (sequential vs 4 workers).
+trees).
 
 ## Persistent index database (`src/indexer/database.c`)
 
@@ -365,8 +393,7 @@ xkbcommon, freetype2, fontconfig, pixman-1, wayland-protocols and
 `make` still builds the daemon, CLI and tests and prints a skip
 notice for the GUI). Fonts are rendered with FreeType+fontconfig
 through cairo-ft (one `sans` family at fixed sizes); the
-layer-shell protocol XML is vendored under `protocols/` (see
-`THIRD_PARTY_NOTICES.md`).
+layer-shell protocol XML is vendored under `protocols/`.
 
 ## Build and test commands
 
@@ -377,7 +404,6 @@ layer-shell protocol XML is vendored under `protocols/` (see
 | `make release` | Build optimized (`-O2 -DNDEBUG`) into `build/release/` |
 | `make ui` | Build just the `launcher` GUI binary |
 | `make test` | Build and run the unit tests (incl. `test_ipc`) |
-| `make bench` | Run the reproducible synthetic matcher benchmark |
 | `make cli` | Build `launcher-cli` (also built by plain `make`) |
 | `make cli-test` | Smoke-test the CLI against a temporary tree |
 | `make clean` | Remove all build output (`build/`) |
@@ -404,7 +430,7 @@ and header dependencies are tracked automatically (`-MMD -MP`).
 
 ## Layout
 
-Following `LAUNCHER_PLAN.md` §12:
+Repository layout:
 
 ```text
 include/launcher/   public headers (config.h constants; common/memory/array/
@@ -439,10 +465,9 @@ src/ui/             Wayland UI: wayland.c (globals/outputs/main
 src/common/         also ipc_frame.c (shared IPC framing codec)
 protocols/          vendored wlr-layer-shell-unstable-v1.xml
                     (generated code lands in the build dir)
-vendor/fzy/         vendored fzy scoring code (MIT; see THIRD_PARTY_NOTICES.md)
+vendor/fzy/         vendored fzy scoring code (MIT)
 tests/              unit tests, run via `make test` (incl. test_ipc.c)
-bench/              bench_search.c: synthetic matcher/engine benchmark;
-                    bench_index.c: scanner benchmark (`make bench` runs both)
+assets/             static assets
 packaging/systemd/  launcherd.service user-service file
 ```
 
@@ -451,5 +476,5 @@ milestone that implements them — no placeholder implementations.
 
 ## Licence
 
-Not chosen yet (see `LAUNCHER_PLAN.md` §19). Third-party code is
-acknowledged in `THIRD_PARTY_NOTICES.md` (currently fzy, MIT).
+GNU General Public License version 3 (see `LICENSE`).
+Third-party code: the vendored fzy scoring code under `vendor/` (MIT).

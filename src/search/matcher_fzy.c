@@ -1,6 +1,6 @@
 /*
- * Project matcher API backed by vendored fzy (vendor/fzy/, MIT;
- * see THIRD_PARTY_NOTICES.md). Hot path (has_match/score) allocates
+ * Project matcher API backed by vendored fzy (vendor/fzy/, MIT).
+ * Hot path (has_match/score) allocates
  * nothing; see launcher/matcher.h for the allocation contract.
  */
 

@@ -495,7 +495,7 @@ static void test_broad_query(void)
 	launcher_search_destroy(engine);
 }
 
-/* Benchmark regression suite (docs/LAUNCHER_COMPARISON.md §C.1):
+/* Benchmark regression suite (comparative benchmark §C.1):
  * controlled catalogue mirroring real registration shapes (apps:
  * corpus text + name title; dirs/files: full path text + basename
  * title). Asserts ranking positions, not just presence. */

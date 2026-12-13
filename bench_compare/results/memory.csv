@@ -1,9 +1,0 @@
-subject,phase,rss_start_kb,rss_median_kb,rss_max_kb,pss_median_kb,cpu_jiffies_s,cpu_percent_1core,window_s,samples,notes,load1
-ours-daemon,daemon_idle_no_gui_30s,24264,24264,24264,20878,0.03,0.1,30.1,60,,3.15
-ours-gui,gui_open_idle_30s,11508,11508,11508,4957,0.03,0.1,30.1,60,,2.95
-ours-daemon,daemon_during_gui_open_resample5s,24748,24748,24748,21358,0.02,0.399,5.0,10,daemon sampled across GUI-open period boundary,
-fuzzel,gui_open_idle_30s,36348,36348,36348,25286,0.0,0.0,30.2,60,,2.23
-rofi,gui_open_idle_30s,66284,66284,66284,37644,0.32,1.057,30.3,60,,1.75
-ours-daemon,active_ipc_search_30s,,24748,24748,21362,27.61,91.976,30.0,2384,"2384 IPC queries in window (backend only, no render)",2.42
-fuzzel,active_preset_launch_loop_30s_PROXY,,,,,20.19,66.555,30.3,66,PROXY: repeated preset launches (no synthetic typing); children CPU only,2.78
-rofi,active_preset_launch_loop_30s_PROXY,,,,,25.853,84.545,30.6,33,PROXY: repeated preset launches (no synthetic typing); children CPU only,3.32

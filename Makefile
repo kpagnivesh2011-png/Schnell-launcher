@@ -1,6 +1,6 @@
 # LAUNCHER build system (LAUNCHER_PLAN.md §4.2)
 #
-# Targets: make, make debug, make release, make test, make bench, make clean
+# Targets: make, make debug, make release, make test, make clean
 # Compiler: override with e.g. `make CC=clang` (GCC and Clang both work).
 # Modes build into separate directories so switching never needs a clean:
 #   release (default) -> build/release/, debug -> build/debug/
@@ -63,7 +63,7 @@ endif
 
 # fzy matcher: our src/search/matcher_fzy.c wrapper plus the vendored
 # upstream scoring code. Vendor objects use isolated flags (upstream
-# code is not -Wconversion clean); see THIRD_PARTY_NOTICES.md.
+# code is not -Wconversion clean).
 VENDOR_SOURCES := vendor/fzy/src/match.c
 VENDOR_OBJECTS := $(patsubst vendor/%.c,$(BUILD_DIR)/vendor/%.o,$(VENDOR_SOURCES))
 VENDOR_DEPS := $(VENDOR_OBJECTS:.o=.d)
@@ -97,7 +97,7 @@ TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 
-.PHONY: all debug release test bench clean cli cli-test ui
+.PHONY: all debug release test clean cli cli-test ui
 .DELETE_ON_ERROR:
 
 CLI_BIN := $(BUILD_DIR)/launcher-cli
@@ -178,17 +178,6 @@ $(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(E
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) $(IPC_LINK_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
 
-BENCH_BIN := $(BUILD_DIR)/bench_search
-BENCH_INDEX_BIN := $(BUILD_DIR)/bench_index
-
-$(BENCH_BIN): bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) | $(BUILD_DIR)
-	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/bench_search.d -o $@ $(LDLIBS)
-
-$(BENCH_INDEX_BIN): bench/bench_index.c $(COMMON_OBJECTS) $(INDEXER_OBJECTS) | $(BUILD_DIR)
-	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) bench/bench_index.c $(COMMON_OBJECTS) $(INDEXER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/bench_index.d -o $@ $(LDLIBS)
-
 $(BUILD_DIR):
 	mkdir -p $@
 
@@ -201,14 +190,10 @@ debug:
 release:
 	$(MAKE) MODE=release all
 
-bench: $(BENCH_BIN) $(BENCH_INDEX_BIN)
-	./$(BENCH_BIN)
-	./$(BENCH_INDEX_BIN)
-
 clean:
 	rm -rf build
 
--include $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/bench_search.d $(BUILD_DIR)/bench_index.d $(BUILD_DIR)/launcher-cli.d \
+-include $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/launcher-cli.d \
 	$(CORE_OBJECTS:.o=.d) $(DAEMON_OBJECTS:.o=.d) $(IPC_CLIENT_OBJECT:.o=.d) \
 	$(UI_OBJECTS:.o=.d) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.d \
 	$(PROTO_DIR)/xdg-shell-protocol.d
