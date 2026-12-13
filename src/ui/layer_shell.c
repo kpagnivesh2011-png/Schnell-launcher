@@ -1,5 +1,5 @@
 /*
- * Layer-shell surface lifecycle (overlay layer, exclusive
+ * Layer-shell surface lifecycle (top layer, exclusive
  * keyboard interactivity) and size/position management. The
  * surface is anchored top-left with explicit margins computed
  * from the chosen output's logical size, which centers the
@@ -73,9 +73,13 @@ bool ui_layer_create_surface(launcher_ui *ui)
 		LAUNCHER_LOG_ERROR("ui: cannot create wl_surface");
 		return false;
 	}
+	/* TOP layer, not OVERLAY: still above normal/fullscreen
+	 * windows, but below overlay surfaces (screenshot selection
+	 * UI, notifications) so those tools stay usable over the
+	 * launcher instead of being hidden underneath it. */
 	layer = zwlr_layer_shell_v1_get_layer_surface(
 		ui->layer_shell, ui->surface, chosen_output_object(ui),
-		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "schnell");
+		ZWLR_LAYER_SHELL_V1_LAYER_TOP, "schnell");
 	if (layer == NULL) {
 		LAUNCHER_LOG_ERROR("ui: cannot create layer surface");
 		wl_surface_destroy(ui->surface);
