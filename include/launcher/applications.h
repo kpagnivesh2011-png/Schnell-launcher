@@ -139,9 +139,11 @@ bool launcher_applications_register_into_engine(launcher_applications *index,
 
 /*
  * Launch an application (never via a shell). `target` (may be NULL)
- * feeds %f/%F/%u/%U field codes. options may be NULL unless the
- * entry has Terminal=true, which then fails. Does not wait for the
- * child: the daemon owns SIGCHLD disposition in the long run.
+ * feeds %f/%F/%u/%U field codes; when the Exec line consumes the
+ * target through no field code at all, the target is appended as
+ * its own final argument (argv only). options may be NULL unless
+ * the entry has Terminal=true, which then fails. Does not wait for
+ * the child: the daemon owns SIGCHLD disposition in the long run.
  */
 bool launcher_application_launch(const launcher_application *application,
 				 const char *target,

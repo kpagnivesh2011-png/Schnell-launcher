@@ -82,10 +82,13 @@ static bool push_copy(launcher_array *items, const char *text)
  * %f/%F/%u/%U take target (omitted when NULL), %i expands to
  * --icon <icon> as a whole token, %c/%k substitute name/desktop
  * file, %% is a literal %, deprecated codes are removed.
+ * *target_consumed (when non-NULL) is set when a %f/%F/%u/%U code
+ * in this token took the target.
  */
 static bool expand_token(launcher_array *out, const char *token,
 			 const char *icon, const char *name,
-			 const char *desktop_file, const char *target)
+			 const char *desktop_file, const char *target,
+			 bool *target_consumed)
 {
 	launcher_strbuf built;
 	bool ok = true;
@@ -116,6 +119,9 @@ static bool expand_token(launcher_array *out, const char *token,
 		case 'U':
 			if (target != NULL) {
 				ok = launcher_strbuf_append(&built, target);
+				if (target_consumed != NULL) {
+					*target_consumed = true;
+				}
 			}
 			break;
 		case 'c':
@@ -206,9 +212,21 @@ static bool launch_with_argv(const launcher_application *application,
 			ok = push_copy(&expanded, options->terminal_argv[i]);
 		}
 	}
-	for (i = 0; i < template_argc && ok; i++) {
-		ok = expand_token(&expanded, template_argv[i], icon, name,
-				  application->desktop_file, target);
+	{
+		bool target_consumed = false;
+
+		for (i = 0; i < template_argc && ok; i++) {
+			ok = expand_token(&expanded, template_argv[i], icon,
+					  name, application->desktop_file,
+					  target, &target_consumed);
+		}
+		/* Target with no field code anywhere in Exec (e.g. a
+		 * Helium entry stripped of %U): append it as its own
+		 * argument instead of silently dropping it. This is
+		 * argv-only, never a shell string. */
+		if (ok && target != NULL && !target_consumed) {
+			ok = push_copy(&expanded, target);
+		}
 	}
 	if (!ok || expanded.len == 0) {
 		free_expanded(&expanded);

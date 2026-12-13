@@ -15,20 +15,22 @@
  *   create -> init -> start -> stop -> destroy
  *
  * init() opens the database (creating/migrating/recovering it per
- * launcher/database.h) and synchronously loads the existing index
- * into the published snapshot, so a restored index is immediately
- * available via launcher_index_system_snapshot() — before any scan.
+ * launcher/database.h) and records the existing row count, so a
+ * restored index is immediately available via
+ * launcher_index_system_snapshot() — before any scan. (Snapshots
+ * load the database on demand; the coordinator only bumps a
+ * generation counter per applied batch, never a full reload.)
  *
  * start() spawns one coordinator thread that (1) registers inotify
  * watches, (2) in the background rescans the configured roots,
- * upserts missing/changed entries, deletes stale rows, republishes
- * the snapshot, and drains events queued during the scan, then
- * (3) loops on watcher polling, republishing the snapshot after
+ * upserts missing/changed entries, deletes stale rows, bumps the
+ * snapshot generation, and drains events queued during the scan,
+ * then (3) loops on watcher polling, bumping the generation after
  * every applied batch. The launcher never waits for the complete
- * scan to become usable: earlier snapshots serve until the refresh
- * lands. stop() signals and joins the coordinator (an in-flight
- * scan finishes first — the scanner has no cancel knob yet);
- * destroy implies stop.
+ * scan to become usable: the restored database serves until the
+ * refresh lands. stop() signals and joins the coordinator (an
+ * in-flight scan finishes first — the scanner has no cancel knob
+ * yet); destroy implies stop.
  *
  * Only the coordinator thread touches the database and watcher
  * after init; snapshot/status are safe to call from other threads.
@@ -55,7 +57,7 @@ typedef struct {
 	bool restored_existing_index; /* init found rows in the DB */
 	bool scan_completed;	    /* a background scan has finished */
 	bool scan_in_progress;
-	size_t indexed_entries; /* entries in the published snapshot */
+	size_t indexed_entries; /* database rows at last publish/init */
 	size_t snapshot_entries;
 	uint64_t snapshot_generation; /* increments per published snapshot */
 	size_t watches_active;
@@ -92,9 +94,11 @@ void launcher_index_system_stop(launcher_index_system *system);
 void launcher_index_system_destroy(launcher_index_system *system);
 
 /*
- * Deep-copy the currently published entries (owned by caller;
- * release with launcher_scan_results_free). Available immediately
- * after init, refreshed after scans and applied event batches.
+ * Load a snapshot of the current database contents (owned by
+ * caller; release with launcher_scan_results_free). Available
+ * immediately after init; reflects every scan/batch applied so
+ * far. Costs one full table listing — call on catalogue-refresh
+ * boundaries, not per query.
  */
 bool launcher_index_system_snapshot(launcher_index_system *system,
 				    launcher_array *out_entries);

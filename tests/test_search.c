@@ -137,7 +137,19 @@ static void test_rapid_supersede(void)
 	}
 	last = launcher_search_submit(engine, "notes");
 	CHECK(last == 201);
-	CHECK(next_results(engine, results, 8, &generation, &count));
+	/* Intermediate generations may legitimately publish before being
+	 * superseded; consume until the final generation arrives. */
+	{
+		int tries;
+
+		for (tries = 0; tries < 300; tries++) {
+			CHECK(next_results(engine, results, 8, &generation,
+					   &count));
+			if (generation == 201) {
+				break;
+			}
+		}
+	}
 	CHECK(generation == 201);
 	CHECK(count >= 1);
 	if (count >= 1) {

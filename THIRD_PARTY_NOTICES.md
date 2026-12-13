@@ -29,3 +29,26 @@ LAUNCHER code wraps this library behind its own API in
 That wrapper supplies a fully case-insensitive subsequence test
 (upstream `has_match` only folds case for lowercase needles) and
 normalises the empty-query score; see the header for details.
+
+## wlr-layer-shell protocol XML (vendored)
+
+`protocols/wlr-layer-shell-unstable-v1.xml` is the
+`zwlr_layer_shell_unstable_v1` Wayland protocol definition,
+vendored because many systems ship libwayland but not this
+protocol's XML. Source: the wlroots project protocol directory
+(`protocol/wlr-layer-shell-unstable-v1.xml`, fetched from
+gitlab.freedesktop.org/wlroots/wlroots).
+
+Copyright © 2017 Drew DeVault. Permission to use, copy, modify,
+distribute, and sell this software and its documentation for any
+purpose is hereby granted without fee, provided that the above
+copyright notice and this permission notice appear in all copies
+(as they do in the vendored XML file itself). The full licence
+text is in the `<copyright>` element of the XML file.
+
+The Makefile generates the C client header / private protocol
+code from this XML at build time with `wayland-scanner` into the
+build directory; no generated code is committed. The xdg-shell
+protocol (for the `xdg_popup` reference from layer-shell's
+`get_popup`) is taken from the system `wayland-protocols`
+package at build time.

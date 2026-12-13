@@ -1,0 +1,994 @@
+/*
+ * Tests for launcher/ipc.h: frame codec bounds, and a full
+ * daemon-service + IPC client integration run over a real Unix
+ * socket in-process (server thread + client endpoint). Covers
+ * queries per character (generation switching), application /
+ * file / calculator / web activation, Helium-specific Google
+ * activation (desktop entry with %U, without any URI code, and
+ * the helium-browser PATH fallback), stale-generation rejection,
+ * PING/STATUS, socket permissions and malformed frames.
+ * Activation targets are fake capture scripts, never real
+ * applications or browsers.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <dirent.h>
+
+#include "launcher/ipc.h"
+#include "launcher/memory.h"
+#include "../src/daemon/ipc_server.h"
+
+static int failures;
+
+#define CHECK(condition)                                                   \
+	do {                                                               \
+		if (!(condition)) {                                      \
+			fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__,    \
+				__LINE__, #condition);                   \
+			failures++;                                      \
+		}                                                        \
+	} while (0)
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+/* ---------------- frame codec unit tests ---------------- */
+
+static void test_frame_codec(void)
+{
+	launcher_ipc_writer writer;
+	launcher_ipc_receiver *receiver;
+	uint8_t type = 0;
+	uint64_t generation = 0;
+	const unsigned char *body = NULL;
+	size_t body_len = 0;
+	size_t i;
+	launcher_ipc_writer body_writer;
+	unsigned char header[4];
+	int fd;
+
+	launcher_ipc_writer_init(&body_writer);
+	CHECK(launcher_ipc_writer_put_string(&body_writer, "hello", 5));
+	CHECK(!launcher_ipc_writer_put_string(
+		&body_writer, "x", LAUNCHER_IPC_MAX_STRING + 1));
+
+	launcher_ipc_writer_init(&writer);
+	CHECK(launcher_ipc_build_frame(&writer, LAUNCHER_IPC_QUERY, 42,
+				       body_writer.data, body_writer.len));
+	launcher_ipc_writer_reset(&body_writer);
+
+	receiver = launcher_ipc_receiver_create();
+	CHECK(receiver != NULL);
+	/* Byte-at-a-time feeding: nothing until the frame completes. */
+	for (i = 0; i < writer.len; i++) {
+		CHECK(launcher_ipc_receiver_feed(receiver, writer.data + i, 1));
+		if (i + 1 < writer.len) {
+			CHECK(launcher_ipc_receiver_next(receiver, &type,
+							 &generation, &body,
+							 &body_len) == 0);
+		}
+	}
+	CHECK(launcher_ipc_receiver_next(receiver, &type, &generation, &body,
+					 &body_len) == 1);
+	CHECK(type == LAUNCHER_IPC_QUERY);
+	CHECK(generation == 42);
+	{
+		launcher_ipc_reader reader;
+		const unsigned char *bytes = NULL;
+		size_t len = 0;
+
+		launcher_ipc_reader_init(&reader, body, body_len);
+		CHECK(launcher_ipc_reader_get_bytes(&reader, &bytes, &len));
+		CHECK(len == 5 && memcmp(bytes, "hello", 5) == 0);
+		CHECK(launcher_ipc_reader_at_end(&reader));
+	}
+	launcher_ipc_receiver_destroy(receiver);
+	launcher_ipc_writer_reset(&writer);
+
+	/* Oversized payload length is a protocol violation. */
+	receiver = launcher_ipc_receiver_create();
+	header[0] = (unsigned char)(300000u >> 24);
+	header[1] = (unsigned char)(300000u >> 16);
+	header[2] = (unsigned char)(300000u >> 8);
+	header[3] = (unsigned char)300000u;
+	CHECK(launcher_ipc_receiver_feed(receiver, header, sizeof(header)));
+	CHECK(launcher_ipc_receiver_next(receiver, &type, &generation, &body,
+					 &body_len) == -1);
+	launcher_ipc_receiver_destroy(receiver);
+
+	/* Wrong protocol version is a protocol violation. */
+	receiver = launcher_ipc_receiver_create();
+	CHECK(receiver != NULL);
+	{
+		unsigned char frame[16] = {0};
+		uint32_t payload = LAUNCHER_IPC_FIXED_HEADER;
+
+		frame[0] = (unsigned char)(payload >> 24);
+		frame[3] = (unsigned char)payload;
+		frame[4] = (unsigned char)LAUNCHER_IPC_HELLO;
+		frame[5] = 99; /* bogus version */
+		CHECK(launcher_ipc_receiver_feed(receiver, frame,
+						 sizeof(frame)));
+		CHECK(launcher_ipc_receiver_next(receiver, &type, &generation,
+						 &body, &body_len) == -1);
+	}
+	launcher_ipc_receiver_destroy(receiver);
+
+	/* build_frame refuses oversized bodies. */
+	launcher_ipc_writer_init(&writer);
+	CHECK(!launcher_ipc_build_frame(&writer, LAUNCHER_IPC_QUERY, 1,
+					(const unsigned char *)"x",
+					LAUNCHER_IPC_MAX_FRAME));
+	launcher_ipc_writer_reset(&writer);
+
+	/* Default socket path honours LAUNCHER_SOCK. */
+	fd = 0;
+	(void)fd;
+	setenv("LAUNCHER_SOCK", "/tmp/launcher-ipc-test.sock", 1);
+	{
+		char path[512];
+
+		CHECK(launcher_ipc_socket_path(path, sizeof(path)));
+		CHECK(strcmp(path, "/tmp/launcher-ipc-test.sock") == 0);
+		CHECK(!launcher_ipc_socket_path(path, 4));
+	}
+	unsetenv("LAUNCHER_SOCK");
+}
+
+/* ---------------- filesystem fixtures ---------------- */
+
+static bool write_file(const char *path, const char *content)
+{
+	FILE *fp = fopen(path, "w");
+
+	if (fp == NULL) {
+		return false;
+	}
+	if (fputs(content, fp) == EOF) {
+		fclose(fp);
+		return false;
+	}
+	return fclose(fp) == 0;
+}
+
+static char *path_join(const char *a, const char *b)
+{
+	size_t len = strlen(a) + strlen(b) + 2;
+	char *result = malloc(len);
+
+	if (result != NULL) {
+		snprintf(result, len, "%s/%s", a, b);
+	}
+	return result;
+}
+
+static bool make_script(const char *path, const char *capture_path)
+{
+	char content[1024];
+
+	snprintf(content, sizeof(content), "#!/bin/sh\nprintf '%%s\\n' \"$@\" > "
+					   "\"%s\"\n",
+		 capture_path);
+	if (!write_file(path, content)) {
+		return false;
+	}
+	return chmod(path, 0755) == 0;
+}
+
+static bool file_contains(const char *path, const char *needle)
+{
+	char buffer[8192];
+	FILE *fp = fopen(path, "r");
+	size_t got;
+
+	if (fp == NULL) {
+		return false;
+	}
+	got = fread(buffer, 1, sizeof(buffer) - 1, fp);
+	fclose(fp);
+	buffer[got] = '\0';
+	return strstr(buffer, needle) != NULL;
+}
+
+static bool wait_file_contains(const char *path, const char *needle,
+			       int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	while (now_ms() < deadline) {
+		if (file_contains(path, needle)) {
+			return true;
+		}
+		{
+			struct timespec ts = {0, 20 * 1000 * 1000};
+
+			nanosleep(&ts, NULL);
+		}
+	}
+	return file_contains(path, needle);
+}
+
+static void remove_tree(const char *path)
+{
+	DIR *dir = opendir(path);
+	struct dirent *entry;
+
+	if (dir == NULL) {
+		unlink(path);
+		return;
+	}
+	while ((entry = readdir(dir)) != NULL) {
+		char *child;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0) {
+			continue;
+		}
+		child = path_join(path, entry->d_name);
+		if (child != NULL) {
+			struct stat st;
+
+			if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+				remove_tree(child);
+			} else {
+				unlink(child);
+			}
+			free(child);
+		}
+	}
+	closedir(dir);
+	rmdir(path);
+}
+
+/* ---------------- server harness ---------------- */
+
+typedef struct {
+	launcher_daemon_service *service;
+	const char *socket_path;
+	_Atomic bool stop;
+	bool served_ok;
+} server_context;
+
+static void *server_thread(void *arg)
+{
+	server_context *ctx = arg;
+
+	ctx->served_ok = launcher_ipc_server_serve(ctx->service,
+						   ctx->socket_path, &ctx->stop);
+	return NULL;
+}
+
+typedef struct {
+	char *root;
+	char *tree;
+	char *apps_dir; /* <root>/apps-phaseN with applications/ inside */
+	char *bin_dir;
+	char *socket_path;
+	char *db_path;
+	char *app_capture;
+	char *helium_capture;
+	char *xdg_capture;
+	char *helium_bin_capture;
+} fixture;
+
+static bool make_dirs(const char *path)
+{
+	return mkdir(path, 0755) == 0;
+}
+
+/* One phase: fresh daemon service + server thread + client. */
+typedef struct {
+	fixture fx;
+	server_context server;
+	pthread_t thread;
+	launcher_daemon_service *service;
+	launcher_ipc_client *client;
+	uint64_t generation;
+	char *saved_path_env;
+} phase;
+
+static void phase_stop(phase *ph)
+{
+	if (ph->client != NULL) {
+		launcher_ipc_client_destroy(ph->client);
+		ph->client = NULL;
+	}
+	atomic_store(&ph->server.stop, true);
+	if (ph->service != NULL) {
+		pthread_join(ph->thread, NULL);
+		launcher_daemon_service_destroy(ph->service);
+		ph->service = NULL;
+	}
+	if (ph->saved_path_env != NULL) {
+		setenv("PATH", ph->saved_path_env, 1);
+		free(ph->saved_path_env);
+		ph->saved_path_env = NULL;
+	}
+}
+
+static bool pump_until_results(launcher_ipc_client *client, uint64_t want_gen,
+			       launcher_ipc_result **out_results,
+			       size_t *out_count, int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	while (now_ms() < deadline) {
+		struct pollfd pfd;
+		int rc;
+
+		launcher_ipc_client_process(client);
+		for (;;) {
+			uint64_t gen = 0;
+			launcher_ipc_result *results = NULL;
+			size_t count = 0;
+
+			if (!launcher_ipc_client_take_results(client, &gen,
+							      &results, &count)) {
+				break;
+			}
+			if (gen == want_gen) {
+				*out_results = results;
+				*out_count = count;
+				return true;
+			}
+			launcher_ipc_results_free(results, count);
+		}
+		if (launcher_ipc_client_disconnected(client)) {
+			return false;
+		}
+		pfd.fd = launcher_ipc_client_fd(client);
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 20);
+		(void)rc;
+	}
+	return false;
+}
+
+/* Submit (fresh generation) and wait; caller owns results. */
+static bool query_wait(phase *ph, const char *text,
+		       launcher_ipc_result **out_results, size_t *out_count,
+		       uint64_t *out_gen, int timeout_ms)
+{
+	ph->generation++;
+	if (!launcher_ipc_client_send_query(ph->client, ph->generation, text)) {
+		return false;
+	}
+	*out_gen = ph->generation;
+	return pump_until_results(ph->client, ph->generation, out_results,
+				  out_count, timeout_ms);
+}
+
+static int find_result(const launcher_ipc_result *results, size_t count,
+		       launcher_result_type type, const char *title_needle)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (results[i].type == type &&
+		    (title_needle == NULL ||
+		     strstr(results[i].title, title_needle) != NULL)) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/* Retry a query until a result of the wanted shape appears (the
+ * daemon's initial scan lands asynchronously). Returns the index
+ * into the freshest results (owned by caller) or -1. */
+static int query_until(phase *ph, const char *text,
+		       launcher_result_type type, const char *title_needle,
+		       launcher_ipc_result **out_results, size_t *out_count,
+		       uint64_t *out_gen, int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	while (now_ms() < deadline) {
+		int index;
+
+		if (!query_wait(ph, text, out_results, out_count, out_gen,
+				1500)) {
+			continue;
+		}
+		index = find_result(*out_results, *out_count, type,
+				    title_needle);
+		if (index >= 0) {
+			return index;
+		}
+		launcher_ipc_results_free(*out_results, *out_count);
+		*out_results = NULL;
+		*out_count = 0;
+	}
+	return -1;
+}
+
+/* Send ACTIVATE and wait for ACK (1) or ERROR (0). */
+static int activate_wait(phase *ph, uint64_t generation,
+			 const launcher_ipc_result *result, uint32_t index,
+			 char **out_payload, uint32_t *out_error_code,
+			 int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	*out_payload = NULL;
+	*out_error_code = 0;
+	if (!launcher_ipc_client_send_activate(ph->client, generation, result,
+					       index, NULL)) {
+		return -1;
+	}
+	while (now_ms() < deadline) {
+		struct pollfd pfd;
+		int rc;
+
+		launcher_ipc_client_process(ph->client);
+		{
+			uint64_t gen = 0;
+			launcher_result_type ack_type =
+				LAUNCHER_RESULT_APPLICATION;
+			char *payload = NULL;
+
+			if (launcher_ipc_client_take_ack(ph->client, &gen,
+							 &ack_type, &payload)) {
+				(void)gen;
+				(void)ack_type;
+				*out_payload = payload;
+				return 1;
+			}
+		}
+		{
+			uint64_t gen = 0;
+			uint32_t code = 0;
+			char *message = NULL;
+
+			if (launcher_ipc_client_take_error(ph->client, &gen,
+							   &code, &message)) {
+				(void)gen;
+				free(message);
+				*out_error_code = code;
+				return 0;
+			}
+		}
+		pfd.fd = launcher_ipc_client_fd(ph->client);
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 20);
+		(void)rc;
+	}
+	return -1;
+}
+
+static bool phase_start(phase *ph, const char *tmp_root, int phase_no,
+			const char *helium_exec_suffix, bool with_helium_entry,
+			const char *path_prefix)
+{
+	char phase_dir[512];
+	char applications_dir[2048];
+	char script_path[512];
+	char content[1024];
+	const char *roots[1];
+	const char *app_dirs[1];
+	launcher_daemon_service_config config;
+
+	memset(ph, 0, sizeof(*ph));
+	snprintf(phase_dir, sizeof(phase_dir), "%s/phase%d", tmp_root, phase_no);
+	snprintf(applications_dir, sizeof(applications_dir), "%s/apps",
+		 phase_dir);
+	ph->fx.root = launcher_strdup(tmp_root);
+	ph->fx.tree = path_join(tmp_root, "tree");
+	ph->fx.apps_dir = launcher_strdup(applications_dir);
+	ph->fx.bin_dir = path_join(ph->fx.root, "bin");
+	ph->fx.socket_path = path_join(phase_dir, "test.sock");
+	ph->fx.db_path = path_join(phase_dir, "index.sqlite");
+	ph->fx.app_capture = path_join(phase_dir, "app.capture");
+	ph->fx.helium_capture = path_join(phase_dir, "helium.capture");
+	ph->fx.xdg_capture = path_join(phase_dir, "xdg.capture");
+	ph->fx.helium_bin_capture = path_join(phase_dir, "helium-bin.capture");
+	if (ph->fx.root == NULL || ph->fx.tree == NULL ||
+	    ph->fx.apps_dir == NULL || ph->fx.bin_dir == NULL ||
+	    ph->fx.socket_path == NULL || ph->fx.db_path == NULL ||
+	    ph->fx.app_capture == NULL || ph->fx.helium_capture == NULL ||
+	    ph->fx.xdg_capture == NULL || ph->fx.helium_bin_capture == NULL) {
+		return false;
+	}
+	if (make_dirs(phase_dir) != true ||
+	    make_dirs(applications_dir) != true) {
+		return false;
+	}
+	{
+		char nested[4096];
+
+		snprintf(nested, sizeof(nested), "%s/applications",
+			 applications_dir);
+		if (!make_dirs(nested)) {
+			return false;
+		}
+	}
+	/* Capture scripts. */
+	snprintf(script_path, sizeof(script_path), "%s/fakeapp.sh", ph->fx.bin_dir);
+	if (!make_script(script_path, ph->fx.app_capture)) {
+		return false;
+	}
+	snprintf(content, sizeof(content),
+		 "[Desktop Entry]\nType=Application\nName=FakeAppUnique\n"
+		 "GenericName=Fake Application\nExec=%s --launched\n",
+		 script_path);
+	{
+		char nested[4096];
+		char *desktop;
+
+		snprintf(nested, sizeof(nested), "%s/applications",
+			 applications_dir);
+		desktop = path_join(nested, "fakeapp.desktop");
+
+		if (desktop == NULL || !write_file(desktop, content)) {
+			free(desktop);
+			return false;
+		}
+		free(desktop);
+	}
+	if (with_helium_entry) {
+		char helium_script[512];
+		char *desktop;
+
+		snprintf(helium_script, sizeof(helium_script), "%s/helium.sh",
+			 ph->fx.bin_dir);
+		if (!make_script(helium_script, ph->fx.helium_capture)) {
+			return false;
+		}
+		snprintf(content, sizeof(content),
+			 "[Desktop Entry]\nType=Application\nName=Helium "
+			 "Browser\nExec=%s %s\n",
+			 helium_script,
+			 helium_exec_suffix != NULL ? helium_exec_suffix : "");
+		{
+			char nested[4096];
+
+			snprintf(nested, sizeof(nested), "%s/applications",
+				 applications_dir);
+			desktop = path_join(nested, "helium.desktop");
+		}
+		if (desktop == NULL || !write_file(desktop, content)) {
+			free(desktop);
+			return false;
+		}
+		free(desktop);
+	}
+	{
+		char script[512];
+
+		snprintf(script, sizeof(script), "%s/xdg-open", ph->fx.bin_dir);
+		if (!make_script(script, ph->fx.xdg_capture)) {
+			return false;
+		}
+		snprintf(script, sizeof(script), "%s/helium-browser",
+			 ph->fx.bin_dir);
+		if (!make_script(script, ph->fx.helium_bin_capture)) {
+			return false;
+		}
+	}
+
+	/* PATH for spawnp fallbacks (xdg-open, helium-browser). */
+	ph->saved_path_env = launcher_strdup(getenv("PATH") != NULL
+						     ? getenv("PATH")
+						     : "");
+	{
+		char new_path[1024];
+
+		if (path_prefix != NULL) {
+			snprintf(new_path, sizeof(new_path), "%s", path_prefix);
+		} else {
+			snprintf(new_path, sizeof(new_path), "%s:%s",
+				 ph->fx.bin_dir,
+				 ph->saved_path_env != NULL
+					 ? ph->saved_path_env
+					 : "/usr/bin:/bin");
+		}
+		setenv("PATH", new_path, 1);
+	}
+
+	memset(&config, 0, sizeof(config));
+	config.db_path = ph->fx.db_path;
+	roots[0] = ph->fx.tree;
+	config.roots = roots;
+	config.root_count = 1;
+	app_dirs[0] = ph->fx.apps_dir;
+	config.application_dirs = app_dirs;
+	config.application_dir_count = 1;
+	ph->service = launcher_daemon_service_create(&config);
+	if (ph->service == NULL) {
+		return false;
+	}
+	ph->server.service = ph->service;
+	ph->server.socket_path = ph->fx.socket_path;
+	atomic_store(&ph->server.stop, false);
+	ph->server.served_ok = false;
+	if (pthread_create(&ph->thread, NULL, server_thread, &ph->server) != 0) {
+		return false;
+	}
+	ph->client = launcher_ipc_client_create(ph->fx.socket_path);
+	if (ph->client == NULL) {
+		return false;
+	}
+	if (!launcher_ipc_client_connect_blocking(ph->client, false, 10000)) {
+		return false;
+	}
+	return true;
+}
+
+static void fixture_free(phase *ph)
+{
+	free(ph->fx.root);
+	free(ph->fx.tree);
+	free(ph->fx.apps_dir);
+	free(ph->fx.bin_dir);
+	free(ph->fx.socket_path);
+	free(ph->fx.db_path);
+	free(ph->fx.app_capture);
+	free(ph->fx.helium_capture);
+	free(ph->fx.xdg_capture);
+	free(ph->fx.helium_bin_capture);
+	memset(&ph->fx, 0, sizeof(ph->fx));
+}
+
+/* Raw-socket malformed frame: bad version must get ERROR+EOF. */
+static void test_raw_bad_version(const char *socket_path)
+{
+	struct sockaddr_un address;
+	int fd;
+	unsigned char frame[16] = {0};
+	unsigned char reply[256];
+	struct pollfd pfd;
+	ssize_t got = -1;
+	uint32_t payload = LAUNCHER_IPC_FIXED_HEADER;
+	int rc;
+
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(fd >= 0);
+	if (fd < 0) {
+		return;
+	}
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
+	CHECK(connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0);
+	frame[0] = (unsigned char)(payload >> 24);
+	frame[3] = (unsigned char)payload;
+	frame[4] = (unsigned char)LAUNCHER_IPC_HELLO;
+	frame[5] = 99;
+	CHECK(send(fd, frame, sizeof(frame), 0) == (ssize_t)sizeof(frame));
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	rc = poll(&pfd, 1, 3000);
+	if (rc > 0) {
+		got = recv(fd, reply, sizeof(reply), 0);
+	}
+	CHECK(got > 12);
+	if (got > 12) {
+		/* payload type byte at offset 4 must be ERROR */
+		CHECK(reply[4] == (unsigned char)LAUNCHER_IPC_ERROR);
+	}
+	close(fd);
+}
+
+int main(void)
+{
+	char tmp_template[] = "/tmp/opencode/launcher-ipc-XXXXXX";
+	char *tmp_root;
+	char *tree_file;
+	char *tree_sub;
+	phase ph;
+	launcher_ipc_result *results = NULL;
+	size_t count = 0;
+	uint64_t gen = 0;
+	int index;
+	char *payload = NULL;
+	uint32_t error_code = 0;
+	int arc;
+	struct stat st;
+
+	tmp_root = mkdtemp(tmp_template);
+	CHECK(tmp_root != NULL);
+	if (tmp_root == NULL) {
+		return 1;
+	}
+	tree_file = path_join(tmp_root, "tree");
+	tree_sub = path_join(tmp_root, "tree/sub");
+	CHECK(tree_file != NULL && tree_sub != NULL);
+	CHECK(make_dirs(tree_file));
+	CHECK(make_dirs(tree_sub));
+	{
+		char *file = path_join(tree_sub, "notes-hello.txt");
+		char *binn = path_join(tmp_root, "bin");
+
+		CHECK(file != NULL && binn != NULL);
+		CHECK(write_file(file, "hello ipc\n"));
+		free(file);
+		CHECK(make_dirs(binn));
+		free(binn);
+	}
+	/* bin dir is created once here because phase_start expects it
+	 * to exist for scripts; scripts themselves are per-phase. */
+
+	test_frame_codec();
+
+	/* ---- Phase 1: full integration with %U Helium entry ---- */
+	CHECK(phase_start(&ph, tmp_root, 1, "%U", true, NULL));
+	if (ph.service == NULL || ph.client == NULL) {
+		fprintf(stderr, "phase1 startup failed\n");
+		phase_stop(&ph);
+		fixture_free(&ph);
+		remove_tree(tmp_root);
+		free(tree_file);
+		free(tree_sub);
+		return failures > 0 ? 1 : 1;
+	}
+	/* Socket permissions: user-only. */
+	CHECK(stat(ph.fx.socket_path, &st) == 0);
+	CHECK((st.st_mode & 0777) == 0700);
+
+	/* Application search + activation (fake capture script). */
+	index = query_until(&ph, "FakeApp", LAUNCHER_RESULT_APPLICATION,
+			    "FakeAppUnique", &results, &count, &gen, 15000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		arc = activate_wait(&ph, gen, &results[index], (uint32_t)index,
+				    &payload, &error_code, 5000);
+		CHECK(arc == 1);
+		free(payload);
+		payload = NULL;
+		CHECK(wait_file_contains(ph.fx.app_capture, "--launched", 3000));
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* File search + activation via fake xdg-open on PATH. */
+	index = query_until(&ph, "notes-hello", LAUNCHER_RESULT_FILE,
+			    "notes-hello.txt", &results, &count, &gen, 15000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		CHECK(strstr(results[index].text, "notes-hello.txt") != NULL);
+		CHECK(strstr(results[index].subtitle, "tree/sub") != NULL);
+		arc = activate_wait(&ph, gen, &results[index], (uint32_t)index,
+				    &payload, &error_code, 5000);
+		CHECK(arc == 1);
+		free(payload);
+		payload = NULL;
+		CHECK(wait_file_contains(ph.fx.xdg_capture, "notes-hello.txt",
+					 3000));
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Calculator: ACK payload is the exact formatted value. */
+	index = query_until(&ph, "2+2", LAUNCHER_RESULT_CALCULATOR, "4",
+			    &results, &count, &gen, 5000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		CHECK(strcmp(results[index].title, "4") == 0);
+		arc = activate_wait(&ph, gen, &results[index], (uint32_t)index,
+				    &payload, &error_code, 5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL && strcmp(payload, "4") == 0);
+		free(payload);
+		payload = NULL;
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Rapid generation switching: stale activation rejected. */
+	{
+		uint64_t stale_gen = 0;
+		launcher_ipc_result *stale_results = NULL;
+		size_t stale_count = 0;
+		int stale_index = query_until(&ph, "FakeApp",
+					      LAUNCHER_RESULT_APPLICATION,
+					      "FakeAppUnique", &stale_results,
+					      &stale_count, &stale_gen, 5000);
+
+		CHECK(stale_index >= 0);
+		index = query_until(&ph, "2+2", LAUNCHER_RESULT_CALCULATOR, "4",
+				    &results, &count, &gen, 5000);
+		CHECK(index >= 0);
+		if (stale_index >= 0) {
+			arc = activate_wait(&ph, stale_gen,
+					    &stale_results[stale_index],
+					    (uint32_t)stale_index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 0);
+			CHECK(error_code == LAUNCHER_IPC_ERR_STALE);
+			free(payload);
+			payload = NULL;
+		}
+		launcher_ipc_results_free(stale_results, stale_count);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+	}
+
+	/* PING/STATUS. */
+	{
+		launcher_ipc_status status;
+		int64_t deadline = now_ms() + 5000;
+		bool got_status = false;
+
+		CHECK(launcher_ipc_client_send_ping(ph.client));
+		while (now_ms() < deadline && !got_status) {
+			launcher_ipc_client_process(ph.client);
+			got_status = launcher_ipc_client_status(ph.client,
+								&status);
+			if (!got_status) {
+				struct pollfd pfd;
+				int rc;
+
+				pfd.fd = launcher_ipc_client_fd(ph.client);
+				pfd.events = POLLIN;
+				pfd.revents = 0;
+				rc = poll(&pfd, 1, 20);
+				(void)rc;
+			}
+		}
+		CHECK(got_status);
+		if (got_status) {
+			CHECK(status.candidate_count > 0);
+			fprintf(stderr,
+				"test_ipc: status entries=%llu candidates=%u "
+				"state=%u\n",
+				(unsigned long long)status.indexed_entries,
+				status.candidate_count, status.index_state);
+		}
+	}
+
+	/* Google via Helium desktop entry (%U expansion). */
+	index = query_until(&ph, "?hello world", LAUNCHER_RESULT_WEB,
+			    "Search Google for", &results, &count, &gen, 5000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		arc = activate_wait(&ph, gen, &results[index], (uint32_t)index,
+				    &payload, &error_code, 5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL &&
+		      strcmp(payload,
+			     "https://www.google.com/search?q=hello%20world") ==
+			      0);
+		free(payload);
+		payload = NULL;
+		CHECK(wait_file_contains(
+			ph.fx.helium_capture,
+			"https://www.google.com/search?q=hello%20world", 3000));
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Malformed frame on the wire is rejected, daemon survives. */
+	launcher_ipc_client_destroy(ph.client);
+	ph.client = NULL;
+	test_raw_bad_version(ph.fx.socket_path);
+	/* Daemon accepts a fresh client afterwards. */
+	ph.client = launcher_ipc_client_create(ph.fx.socket_path);
+	CHECK(ph.client != NULL &&
+	      launcher_ipc_client_connect_blocking(ph.client, false, 5000));
+
+	phase_stop(&ph);
+	fixture_free(&ph);
+
+	/* ---- Phase 2: Helium entry without any URI code ---- */
+	CHECK(phase_start(&ph, tmp_root, 2, "", true, NULL));
+	if (ph.service != NULL && ph.client != NULL) {
+		index = query_until(&ph, "?appended url", LAUNCHER_RESULT_WEB,
+				    "Search Google for", &results, &count,
+				    &gen, 8000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait(&ph, gen, &results[index],
+					    (uint32_t)index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 1);
+			free(payload);
+			payload = NULL;
+			CHECK(wait_file_contains(
+				ph.fx.helium_capture,
+				"https://www.google.com/search?q=appended%20url",
+				3000));
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+	}
+	phase_stop(&ph);
+	fixture_free(&ph);
+
+	/* ---- Phase 3: no desktop entry, helium-browser on PATH ---- */
+	CHECK(phase_start(&ph, tmp_root, 3, NULL, false, NULL));
+	if (ph.service != NULL && ph.client != NULL) {
+		index = query_until(&ph, "?fallbackcheck",
+				    LAUNCHER_RESULT_WEB, "Search Google for",
+				    &results, &count, &gen, 8000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait(&ph, gen, &results[index],
+					    (uint32_t)index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 1);
+			free(payload);
+			payload = NULL;
+			CHECK(wait_file_contains(
+				ph.fx.helium_bin_capture,
+				"https://www.google.com/search?q=fallbackcheck",
+				3000));
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+	}
+	phase_stop(&ph);
+	fixture_free(&ph);
+
+	/* ---- Phase 4: Helium nowhere (empty PATH) -> ERROR ---- */
+	{
+		char *empty_bin = path_join(tmp_root, "emptybin");
+
+		CHECK(empty_bin != NULL && make_dirs(empty_bin));
+		/* phase_start with a fixed PATH consisting only of the
+		 * empty dir: spawnp finds neither helium-browser nor
+		 * helium, and there is no desktop entry. */
+		CHECK(phase_start(&ph, tmp_root, 4, NULL, false, empty_bin));
+		free(empty_bin);
+	}
+	if (ph.service != NULL && ph.client != NULL) {
+		index = query_until(&ph, "?nowhere", LAUNCHER_RESULT_WEB,
+				    "Search Google for", &results, &count,
+				    &gen, 8000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait(&ph, gen, &results[index],
+					    (uint32_t)index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 0);
+			CHECK(error_code == LAUNCHER_IPC_ERR_LAUNCH);
+			free(payload);
+			payload = NULL;
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+	}
+	phase_stop(&ph);
+	fixture_free(&ph);
+
+	remove_tree(tmp_root);
+	free(tree_file);
+	free(tree_sub);
+
+	if (failures != 0) {
+		fprintf(stderr, "test_ipc: %d check(s) failed\n", failures);
+		return 1;
+	}
+	printf("test_ipc: all checks passed\n");
+	return 0;
+}

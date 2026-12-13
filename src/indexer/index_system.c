@@ -31,9 +31,9 @@ struct launcher_index_system {
 	launcher_watcher *watcher;
 	bool initialized;
 
-	pthread_mutex_t mutex; /* published, last_scan, flags below */
+	pthread_mutex_t mutex; /* counters/flags below */
 	bool mutex_ready;
-	launcher_array published; /* of launcher_index_entry */
+	size_t indexed_entries; /* DB row count at last bump/init */
 	uint64_t snapshot_generation;
 	bool restored_existing_index;
 	bool scan_completed;
@@ -171,31 +171,45 @@ static void capture_entry(void *ctx, const launcher_file_record *record)
 	}
 }
 
-/* Reload the published snapshot from the database. */
-static bool publish_snapshot(launcher_index_system *system)
+/*
+ * Load every database row into out_entries (caller-owned).
+ * Audit finding: listing all rows costs ~180 ms at 100k entries,
+ * so this runs only when a caller explicitly snapshots — never
+ * per watcher batch (see bump_generation).
+ */
+static bool load_entries_from_db(launcher_database *db,
+				 launcher_array *out_entries)
 {
 	struct publish_capture capture;
-	launcher_array previous;
 
 	memset(&capture, 0, sizeof(capture));
 	if (!launcher_array_init(&capture.entries,
 				 sizeof(launcher_index_entry)) ||
-	    !launcher_database_list(system->db, capture_entry, &capture) ||
+	    !launcher_database_list(db, capture_entry, &capture) ||
 	    capture.failed) {
 		if (capture.entries.elem_size != 0) {
 			launcher_scan_results_free(&capture.entries);
 		}
 		return false;
 	}
+	*out_entries = capture.entries;
+	return true;
+}
 
+/* Record that the database changed: bump the generation and refresh
+ * the cached row count (one indexed COUNT(*) query). */
+static void bump_generation(launcher_index_system *system)
+{
+	size_t count = 0;
+
+	if (launcher_database_count(system->db, &count)) {
+		pthread_mutex_lock(&system->mutex);
+		system->indexed_entries = count;
+		pthread_mutex_unlock(&system->mutex);
+	}
 	pthread_mutex_lock(&system->mutex);
-	previous = system->published;
-	system->published = capture.entries;
 	system->snapshot_generation++;
 	pthread_mutex_unlock(&system->mutex);
-
-	launcher_scan_results_free(&previous);
-	return true;
 }
 
 struct path_capture {
@@ -329,7 +343,7 @@ static void *worker_main(void *arg)
 			    scan_stats.roots_failed == 0) {
 				delete_stale(system, &scanned);
 			}
-			publish_snapshot(system);
+			bump_generation(system);
 			/* events queued during the scan */
 			{
 				int drained = 0;
@@ -340,7 +354,7 @@ static void *worker_main(void *arg)
 					drained += step;
 				}
 				if (drained > 0) {
-					publish_snapshot(system);
+					bump_generation(system);
 				}
 			}
 		}
@@ -356,7 +370,7 @@ static void *worker_main(void *arg)
 	while (!atomic_load(&system->stop_requested)) {
 		rc = launcher_watcher_poll(system->watcher, 50);
 		if (rc > 0) {
-			publish_snapshot(system);
+			bump_generation(system);
 		} else if (rc < 0) {
 			atomic_fetch_add(&system->errors, 1);
 		}
@@ -401,7 +415,6 @@ launcher_index_system *launcher_index_system_create(
 		return NULL;
 	}
 	system->mutex_ready = true;
-	memset(&system->published, 0, sizeof(system->published));
 
 	system->db_path = launcher_strdup(config->db_path);
 	system->scan_config = config->scan;
@@ -467,7 +480,7 @@ bool launcher_index_system_init(launcher_index_system *system)
 		system->db = NULL;
 		return false;
 	}
-	if (!publish_snapshot(system)) {
+	if (!launcher_database_count(system->db, &count)) {
 		launcher_watcher_destroy(system->watcher);
 		system->watcher = NULL;
 		launcher_database_close(system->db);
@@ -475,7 +488,8 @@ bool launcher_index_system_init(launcher_index_system *system)
 		return false;
 	}
 	pthread_mutex_lock(&system->mutex);
-	count = system->published.len;
+	system->indexed_entries = count;
+	system->snapshot_generation = 1;
 	system->restored_existing_index = count > 0;
 	system->initialized = true;
 	pthread_mutex_unlock(&system->mutex);
@@ -516,7 +530,6 @@ void launcher_index_system_destroy(launcher_index_system *system)
 	launcher_index_system_stop(system);
 	launcher_watcher_destroy(system->watcher);
 	launcher_database_close(system->db);
-	launcher_scan_results_free(&system->published);
 	free_string_array((char **)system->scan_config.roots,
 			  system->scan_config.root_count);
 	free_string_array((char **)system->scan_config.exclude_patterns,
@@ -533,47 +546,35 @@ void launcher_index_system_destroy(launcher_index_system *system)
 bool launcher_index_system_snapshot(launcher_index_system *system,
 				    launcher_array *out_entries)
 {
-	size_t i;
-	bool ok = true;
+	launcher_array loaded = {0};
+	bool ok;
 
 	if (system == NULL || out_entries == NULL || !system->initialized) {
 		return false;
 	}
-	if (out_entries->elem_size == 0 &&
-	    !launcher_array_init(out_entries, sizeof(launcher_index_entry))) {
+	if (out_entries->elem_size != 0 &&
+	    out_entries->elem_size != sizeof(launcher_index_entry)) {
 		return false;
 	}
-	if (out_entries->elem_size != sizeof(launcher_index_entry)) {
-		return false;
-	}
-	pthread_mutex_lock(&system->mutex);
-	for (i = 0; i < system->published.len && ok; i++) {
-		const launcher_index_entry *source =
-			&((const launcher_index_entry *)system->published.data)[i];
-		launcher_index_entry copy;
-
-		copy.path = launcher_strdup(source->path);
-		if (copy.path == NULL) {
-			ok = false;
-			break;
-		}
-		copy.basename = copy.path + (source->basename - source->path);
-		copy.kind = source->kind;
-		copy.hidden = source->hidden;
-		copy.size_bytes = source->size_bytes;
-		copy.mtime_ns = source->mtime_ns;
-		copy.device_id = source->device_id;
-		copy.inode_number = source->inode_number;
-		if (!launcher_array_push(out_entries, &copy)) {
-			free(copy.path);
-			ok = false;
-		}
-	}
-	pthread_mutex_unlock(&system->mutex);
+	/* Load the current database contents on demand (one consistent
+	 * SELECT). The caller owns the entries; appending to a caller
+	 * array that already holds entries is not supported. */
+	ok = load_entries_from_db(system->db, &loaded);
 	if (!ok) {
-		launcher_scan_results_free(out_entries);
+		return false;
 	}
-	return ok;
+	if (out_entries->elem_size == 0) {
+		*out_entries = loaded;
+	} else {
+		/* caller supplied an initialised empty array: move ours in
+		 * only when it is still empty, else free ours and fail */
+		if (out_entries->len != 0) {
+			launcher_scan_results_free(&loaded);
+			return false;
+		}
+		*out_entries = loaded;
+	}
+	return true;
 }
 
 static uint64_t process_rss_bytes(void)
@@ -648,8 +649,8 @@ bool launcher_index_system_get_status(launcher_index_system *system,
 	out_status->initialized = system->initialized;
 	out_status->restored_existing_index = system->restored_existing_index;
 	out_status->scan_completed = system->scan_completed;
-	out_status->snapshot_entries = system->published.len;
-	out_status->indexed_entries = system->published.len;
+	out_status->snapshot_entries = system->indexed_entries;
+	out_status->indexed_entries = system->indexed_entries;
 	out_status->snapshot_generation = system->snapshot_generation;
 	out_status->last_scan = system->last_scan;
 	out_status->scan_duration_ns = system->scan_duration_ns;

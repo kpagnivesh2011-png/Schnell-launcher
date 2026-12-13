@@ -357,7 +357,13 @@ static void test_configurable_weights(void)
 	int t;
 	launcher_search_engine *engine;
 
-	CHECK(launcher_search_create_with_weights(4, NULL) != NULL);
+	{
+		launcher_search_engine *tmp =
+			launcher_search_create_with_weights(4, NULL);
+
+		CHECK(tmp != NULL);
+		launcher_search_destroy(tmp);
+	}
 	launcher_search_destroy(launcher_search_create_with_weights(4, NULL));
 
 	custom = launcher_ranking_default_weights();

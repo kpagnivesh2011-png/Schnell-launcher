@@ -142,7 +142,10 @@ bool launcher_search_set_calculator_enabled(launcher_search_engine *engine,
  * ("Search Google for \"…\"") ranked after all local results; an
  * explicit '?' prefix forces the web result to the front instead.
  * Only the URL/text is constructed locally — never any network
- * activity. Disabled by default; false while scanning.
+ * activity. Disabled by default; false while scanning. Like
+ * calculator results, the web result's text/title point into
+ * alternating engine buffers swapped per publish: copy them
+ * before submitting the next query.
  */
 bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
 					      bool enabled);

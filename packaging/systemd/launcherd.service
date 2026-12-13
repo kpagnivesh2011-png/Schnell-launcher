@@ -1,0 +1,15 @@
+[Unit]
+Description=LAUNCHER daemon (index, applications, search over IPC)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=launcherd
+Restart=on-failure
+# The daemon binds $XDG_RUNTIME_DIR/launcher.sock (mode 0700) itself
+# and creates the index database under the XDG cache directory.
+# Optional overrides via a drop-in: LAUNCHER_DB, LAUNCHER_ROOT,
+# LAUNCHER_SOCK in the environment.
+
+[Install]
+WantedBy=default.target

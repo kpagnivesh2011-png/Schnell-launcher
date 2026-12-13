@@ -1,0 +1,166 @@
+/*
+ * Layer-shell surface lifecycle (overlay layer, exclusive
+ * keyboard interactivity) and size/position management. The
+ * surface is anchored top-left with explicit margins computed
+ * from the chosen output's logical size, which centers the
+ * rectangle deterministically on any output; resizes go through
+ * layer-shell configure events (ack + redraw at the configured
+ * size).
+ */
+
+#include "ui.h"
+
+#include <stdlib.h>
+
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+
+#include "launcher/logging.h"
+
+static void layer_configure(void *data,
+			    struct zwlr_layer_surface_v1 *surface,
+			    uint32_t serial, uint32_t width, uint32_t height)
+{
+	launcher_ui *ui = data;
+
+	(void)surface;
+	zwlr_layer_surface_v1_ack_configure(surface, serial);
+	if (width > 0) {
+		ui->surf_width = (int)width;
+	}
+	if (height > 0) {
+		ui->surf_height = (int)height;
+	}
+	ui->configured = true;
+	ui->dirty = true;
+	ui_render_draw(ui);
+}
+
+static void layer_closed(void *data,
+			 struct zwlr_layer_surface_v1 *surface)
+{
+	launcher_ui *ui = data;
+
+	(void)surface;
+	ui->surface_closed = true;
+	ui->configured = false;
+	ui_request_close(ui, 0);
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+	.configure = layer_configure,
+	.closed = layer_closed,
+};
+
+static struct wl_output *chosen_output_object(const launcher_ui *ui)
+{
+	if (ui->chosen_output >= 0 &&
+	    (size_t)ui->chosen_output < ui->output_count) {
+		return ui->outputs[ui->chosen_output].output;
+	}
+	return NULL;
+}
+
+bool ui_layer_create_surface(launcher_ui *ui)
+{
+	struct zwlr_layer_surface_v1 *layer;
+
+	if (ui == NULL || ui->layer_shell == NULL ||
+	    ui->compositor == NULL || ui->surface != NULL) {
+		return false;
+	}
+	ui->surface = wl_compositor_create_surface(ui->compositor);
+	if (ui->surface == NULL) {
+		LAUNCHER_LOG_ERROR("ui: cannot create wl_surface");
+		return false;
+	}
+	layer = zwlr_layer_shell_v1_get_layer_surface(
+		ui->layer_shell, ui->surface, chosen_output_object(ui),
+		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "launcher");
+	if (layer == NULL) {
+		LAUNCHER_LOG_ERROR("ui: cannot create layer surface");
+		wl_surface_destroy(ui->surface);
+		ui->surface = NULL;
+		return false;
+	}
+	ui->layer_surface = layer;
+	zwlr_layer_surface_v1_add_listener(layer, &layer_listener, ui);
+	zwlr_layer_surface_v1_set_anchor(
+		layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+			      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+	zwlr_layer_surface_v1_set_keyboard_interactivity(
+		layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+	zwlr_layer_surface_v1_set_exclusive_zone(layer, 0);
+	ui->requested_width = 0;
+	ui->requested_height = 0;
+	ui->configured = false;
+	ui->surface_closed = false;
+	ui_layer_update_size(ui);
+	wl_surface_commit(ui->surface);
+	return true;
+}
+
+void ui_layer_destroy_surface(launcher_ui *ui)
+{
+	if (ui == NULL) {
+		return;
+	}
+	ui_render_buffers_reset(ui);
+	if (ui->layer_surface != NULL) {
+		zwlr_layer_surface_v1_destroy(ui->layer_surface);
+		ui->layer_surface = NULL;
+	}
+	if (ui->surface != NULL) {
+		wl_surface_destroy(ui->surface);
+		ui->surface = NULL;
+	}
+	ui->configured = false;
+	ui->requested_width = 0;
+	ui->requested_height = 0;
+}
+
+void ui_layer_update_size(launcher_ui *ui)
+{
+	int width;
+	int height;
+	int out_w;
+	int out_h;
+	int margin_left;
+	int margin_top;
+	int keyboard_interactivity;
+
+	if (ui == NULL || ui->layer_surface == NULL) {
+		return;
+	}
+	width = ui_desired_width(ui);
+	height = ui_desired_height(ui);
+	if (width == ui->requested_width &&
+	    height == ui->requested_height && ui->configured) {
+		/* Size already requested; margins still depend on the
+		 * output, which is announced before the first surface,
+		 * so checking configured here is enough. */
+		return;
+	}
+	out_w = ui_output_logical_width(ui);
+	out_h = ui_output_logical_height(ui);
+	margin_left = 0;
+	margin_top = 0;
+	if (out_w > width) {
+		margin_left = (out_w - width) / 2;
+	}
+	if (out_h > height) {
+		margin_top = (out_h - height) / 2;
+	}
+	zwlr_layer_surface_v1_set_size(ui->layer_surface, (uint32_t)width,
+				       (uint32_t)height);
+	zwlr_layer_surface_v1_set_margin(ui->layer_surface,
+					 (int32_t)margin_top, 0, 0,
+					 (int32_t)margin_left);
+	keyboard_interactivity = 1; /* exclusive */
+	zwlr_layer_surface_v1_set_keyboard_interactivity(
+		ui->layer_surface, (enum zwlr_layer_surface_v1_keyboard_interactivity)keyboard_interactivity);
+	ui->requested_width = width;
+	ui->requested_height = height;
+	if (ui->surface != NULL) {
+		wl_surface_commit(ui->surface);
+	}
+}

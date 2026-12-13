@@ -348,6 +348,11 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 			best_is_name = is_name_field[f];
 		}
 		any = true;
+		/* An exact name-field match cannot be beaten: tier 3,
+		 * exact quality and the name bonus are already maxed. */
+		if (tier == 3 && best_is_name && best_score == INFINITY) {
+			break;
+		}
 	}
 	if (!any) {
 		return false;
