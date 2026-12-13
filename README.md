@@ -1,10 +1,15 @@
 # Schnell
 
+<table>
+  <tr>
+    <td><img src="assets/schnell-icon.svg" width="128" alt="Schnell icon"></td>
+    <td><img src="assets/schnell-logo.svg" alt="Schnell wordmark"></td>
+  </tr>
+</table>
+
 **A fast, minimal, keyboard-first launcher for Linux/Wayland.** Search
 applications and indexed files, calculate, or fall back to the web — with
 results that update after every character you type. For people who disliked fuzzel and rofi for different reasons and just wanted a launcher.
-
-<!-- TODO: add a screenshot or short GIF here, e.g. ![Schnell](assets/screenshot.png) -->
 
 - **Fast.** First frame in ~58 ms on a 2-core Celeron J1800 (Fuzzel 288 ms, Rofi 682 ms in the same test).
 - **Live.** One query per keystroke. No Enter-to-search, no debounce, stale results are dropped.
