@@ -1,289 +1,64 @@
 # Schnell
 
-**Schnell** is a fast, minimal, keyboard-first Linux launcher
-(application and file search, calculator, web fallback) that updates
-results after every character typed.
+**A fast, minimal, keyboard-first launcher for Linux/Wayland.** Search
+applications and indexed files, calculate, or fall back to the web — with
+results that update after every character you type.
 
-**Status:** search core complete (Milestones 0–5) plus the Milestone 6
-daemon/IPC and Milestone 7 minimal Wayland UI: `schnelld` owns the
-index/applications/engine and serves the `schnell` Wayland client
-over a versioned Unix-socket IPC protocol (`include/launcher/ipc.h`).
-The UI is a single rectangle — input on top, live results beneath —
-keyboard-only, updating after every character. Google activation
-opens in the system default browser.
+<!-- TODO: add a screenshot or short GIF here, e.g. ![Schnell](assets/screenshot.png) -->
 
-## Why choose Schnell
+- **Fast.** First frame in ~58 ms on a 2-core Celeron J1800 (Fuzzel 288 ms, Rofi 682 ms in the same test).
+- **Live.** One query per keystroke. No Enter-to-search, no debounce, stale results are dropped.
+- **Native file search.** Indexed in SQLite and kept current incrementally via inotify.
+- **Honest.** Partial results are labelled (`indexing…`) until the catalogue is complete.
+- **Safe.** Launches use `posix_spawn` with an argv array. Nothing is ever passed through a shell.
 
-Measured on the same machine (Celeron J1800, 2 cores, under load)
-against Fuzzel 1.15 and Rofi 2.1.2 with their normal user configs.
-Fuzzel/Rofi figures are their preset-filter GUI launches (their
-result lists were not read back in that study, so no ranking claims
-are made for them); Schnell figures are first-frame / daemon-IPC
-medians from the same study plus current re-measurements.
+> **Status:** early but usable. The search core, the daemon/IPC protocol and
+> a minimal Wayland UI are complete. The UI is keyboard-only, with no icons
+> and no settings screen.
 
-| | Schnell | Fuzzel | Rofi |
-| --- | --- | --- | --- |
-| Warm first frame (median) | **58 ms** | 288 ms | 682 ms |
-| First frame, daemon stopped | 59 ms (maps before the daemon is ready; results stream in) | n/a (no daemon) | n/a (no daemon) |
-| After typing starts | backend answers in ~1–10 ms for most queries (`code` 6 ms, `calc` 9 ms, `terminal` 7 ms; worst measured app query ~25 ms) | preset-filter frame ~290 ms end-to-end, query-independent | preset-filter frame 373–687 ms depending on query |
-| Native indexed file search | **yes** — 100k entries: rare/absent ~3 ms, broad ~23 ms, common-token ~104–120 ms | no (external `find`/dmenu only) | no (cwd filebrowser listing only) |
-| Ranking sanity | `code` → T3 Code first, `terminal` → kitty/Foot first, `calculator`/`foot` → the app first (token-aware tiers) | not measured (lists not read back) | not measured (lists not read back) |
-| Cold-start honesty | partial results are labelled partial while indexing (`indexing…` hint); ready only when the catalogue is complete | renders its filtered list in the first frame | renders its filtered list in the first frame |
-| Calculator + web fallback | built in (Google search in the default browser) | no | no |
-| Memory while open | GUI ~11 MB RSS + daemon 16 MB PSS at ~17k entries (daemon grows with catalogue: ~54 MB RSS at 101k) | 25 MB PSS, single process | 38 MB PSS, single process |
-| Idle CPU | negligible (<0.3% of one core) | 0.00% | ~1% of one core |
+## Compatibility
 
-In short: Schnell opens 5–12× faster than the incumbents, answers
-most queries in single-digit milliseconds, is the only one of the
-three with native indexed file search, and stays honest about
-incomplete results during cold starts — at the cost of a small
-always-on daemon whose memory grows with the catalogue size.
-Its known weak spot is common-token file queries at very large
-catalogues (~100 ms at 100k entries), still labelled and bounded
-rather than silently approximate.
+- Linux, **Wayland only**.
+- Your compositor must implement **`wlr-layer-shell`** (`zwlr_layer_shell_v1`).
+  Schnell is developed and benchmarked on **niri**. Other compositors that
+  implement the protocol (Sway, Hyprland, river, KDE Plasma) should work but
+  are untested. **GNOME (Mutter) does not implement it, so Schnell will not
+  run there.**
 
-## Fuzzy matcher (`src/search/matcher_fzy.c`)
+### Known limitations
 
-`launcher/matcher.h` wraps the vendored [fzy](https://github.com/jhawthorn/fzy)
-scoring code (`vendor/fzy/`, MIT):
+- **Multi-monitor:** Wayland has no "focused output", so Schnell opens on
+  the first output it sees. That is the focused one on typical single-monitor setups.
+- **Clipboard on niri:** the calculator result is copied to the Wayland
+  selection, but niri drops it when the short-lived client exits and your previous
+  clipboard returns. The exact value is also printed to stderr.
+- **Large catalogues:** the daemon's memory grows with the number of indexed
+  files (~16 MB at ~17k entries, ~54 MB RSS at ~101k), and queries made of very
+  common tokens are slower at that size (~100 ms at 100k entries).
+- **One UI client at a time** is served by the daemon.
 
-- `launcher_matcher_has_match()` — allocation-free, ASCII
-  case-insensitive subsequence test (substring and scattered matches,
-  one-character queries included)
-- `launcher_matcher_score()` — fzy score; allocation-free, safe to run
-  over a whole catalogue per query (no per-candidate allocation)
-- `launcher_matcher_score_with_positions()` — score plus matched byte
-  positions for highlighting; intended only for shortlisted results
-
-Empty queries match everything with score 0; candidates over 1024 bytes
-still match at the lowest score (upstream limit).
-
-## Asynchronous search engine (`src/search/engine.c`)
-
-`launcher/search.h` implements the live-search core (plan §3.1/§4.7):
-providers register candidate collections (copied once at registration);
-the caller submits a new query on every keystroke and polls/waits for
-results — no Enter, and searching never blocks the caller. A single
-long-lived worker thread scans candidates (no thread per keystroke);
-the pending slot has depth one, newer queries supersede unstarted ones,
-running scans cancel cooperatively when their generation goes stale,
-and results publish only if still latest, so stale results can never
-overwrite newer ones. Steady-state submit/scan/collect allocate
-nothing (reused buffers, published results copied into the caller's
-array). Empty queries publish an empty result list. Covered by
-`tests/test_search.c`, including rapid-fire superseding over
-100,000 candidates.
-
-## Filesystem scanner (`src/indexer/scanner.c`)
-
-`launcher/indexer.h` scans configured roots with metadata-only
-traversal (`openat`/`fstatat`/`readdir`; indexed file contents are
-never read — only `.gitignore`/`.ignore` control files are). Results
-are path-sorted entries (kind, hidden flag, size, mtime, device/inode).
-Policies: hidden entries included unless disabled; noisy directories
-(`.git`, `.cache`, `node_modules`, `build`, …) excluded by default;
-configured exclude patterns (basename or root-relative) win over
-ignore-file negations; `.gitignore`/`.ignore` support negation,
-directory-only and anchored patterns, `*`/`?`/`[...]`/`**` (deeper
-files win, `.ignore` after `.gitignore` at the same depth);
-directory symlinks are indexed but not followed unless
-`follow_symlinked_dirs` is set, with ancestor-loop detection either
-way. Permission/disappearing-entry errors are counted in stats, never
-fatal. Scanning runs 1–64 parallel directory workers over a shared
-task queue and reports progress by callback; `launcher_indexer_*`
-wraps it in one background thread with polling and cancellation so
-the UI never blocks. Covered by `tests/test_indexer.c` (temporary
-trees).
-
-## Persistent index database (`src/indexer/database.c`)
-
-`launcher/database.h` is the only SQLite-facing module (search logic
-never sees SQL). Schema v1 (`PRAGMA user_version`): `files(id,
-path UNIQUE, basename, parent_path, extension, kind, size_bytes,
-mtime_ns, device_id, inode_number, indexed_at)` with indexes on
-basename/parent/kind. All operations use prepared statements inside
-batched transactions (`BEGIN IMMEDIATE … COMMIT`, rollback on any
-failure, pre-validated batches are atomic), WAL + `synchronous=NORMAL`,
-and an internal mutex. Open creates/migrates to v1, refuses newer
-versions untouched, and recovers from corruption by renaming the bad
-file to `<path>.corrupt` and starting fresh (flagged via
-`launcher_database_recovered_corruption()`; index is rebuildable
-cache data, plan §7.1). Scanner results upsert via
-`launcher_database_upsert_entries()` (deriving parent/extension),
-with path-ordered listing and `integrity_check` support. Call it
-from the indexing worker, never the UI thread. Covered by
-`tests/test_database.c`, including close/reopen persistence and
-garbage-corruption recovery.
-
-## Incremental updates (`src/indexer/watcher.c`)
-
-`launcher/watcher.h` watches indexed directories with inotify and
-applies events to SQLite in batches — ordinary changes never rebuild
-the index: events are drained and coalesced (last action per path
-wins, rename pairs matched by cookie), renames move the row/subtree
-in one transaction and rewrite watch paths, directory deletions
-remove the subtree, and created/moved-in directories are indexed
-recursively and watch-registered (closing the populate race). The
-watcher applies the scanner's hidden/ignore/exclude policy and never
-indexes the database's own files. `IN_Q_OVERFLOW` triggers a
-reconciliation rescan (upsert what exists, delete what vanished,
-rebuild watches), also available explicitly. Drive it synchronously
-via `launcher_watcher_poll()` from the indexer worker or with
-`launcher_watcher_start()` (one event-loop thread, graceful stop).
-Covered by `tests/test_watcher.c` over temporary trees, including a
->16k-event overflow churn and a live search-engine-from-database
-check.
-
-## Index system (`src/indexer/index_system.c`)
-
-`launcher/index_system.h` coordinates scanner, database and watcher
-behind one lifecycle. `init()` opens the DB and publishes the
-restored snapshot immediately (usable before any scan);
-`start()` runs one coordinator thread that registers watches,
-background-rescans (upserting missing entries, deleting stale rows
-unless a root failed), drains queued events, then loops on watcher
-polls republishing the snapshot after each batch — so Schnell
-never waits for a complete scan. `stop()`/`destroy()` shut down
-gracefully (an in-flight scan finishes first). Status reporting
-includes state, scan stats/duration and entries/sec, watch count,
-schema/recovery flags, live process RSS/CPU, and database file
-sizes. Covered by `tests/test_index_system.c`, including restart
-persistence and searchable incremental changes.
-
-## Applications (`src/applications/`)
-
-`launcher/applications.h` discovers applications from XDG data dirs
-(`<dir>/applications`, highest precedence wins by desktop ID),
-parses desktop entries with a proper spec parser (groups, localized
-keys with locale fallback, escapes, lists, quoted Exec tokenisation),
-and filters Hidden/NoDisplay, OnlyShowIn/NotShowIn (against
-`XDG_CURRENT_DESKTOP`), and TryExec availability. Records hold name,
-generic name, comment, icon, keywords, categories, parsed Exec argv,
-and desktop actions. Configured aliases (by desktop ID or app name)
-become searchable terms on their target. Available apps register
-into the search engine as APPLICATION candidates (searchable corpus:
-aliases, name, generic, comment, keywords, executable, desktop ID),
-and refresh works via rediscover + `launcher_search_clear_candidates`.
-Launching expands field codes (`%f %F %u %U %i %c %k %%`, deprecated
-codes removed) and uses `posix_spawn`/`posix_spawnp` — never a shell;
-`Terminal=true` entries require an explicit terminal prefix in the
-launch options. Covered by `tests/test_applications.c` over
-temporary XDG trees (precedence/duplicates, filtering, localisation,
-quoting, aliases, per-character search, launching incl. actions and
-terminal gating).
-
-## Calculator (`src/calculator/`)
-
-`launcher/calculator.h` implements a proper lexer + recursive-descent
-parser (`lexer.c`, `parser.c`, `format.c`): `+ - * / %`, parentheses,
-right-associative `^`, unary +/-, decimal and exponent numbers parsed
-manually (locale-free `.`), `fmod` modulo. Recursion depth is bounded
-(64), every operation is finite-checked, and division/modulo by zero
-and malformed input are reported errors — never eval, never a shell.
-`launcher_calculator_parse_query()` recognises only complete
-expressions containing an operator/parenthesis, so plain numbers and
-text queries fall through to normal search. Results format with
-`%.15g` (no trailing zeros, `-0` → `0`) for accepting/copying.
-Enabling calculator results on the search engine
-(`launcher_search_set_calculator_enabled`) synthesises a CALCULATOR
-result (title = formatted value) updated on every keystroke.
-Extensive coverage in `tests/test_calculator.c`.
-
-## Google fallback (`src/web/google_url.c`)
-
-`launcher/web.h` builds `https://www.google.com/search?q=…` URLs
-locally with strict percent-encoding (everything outside
-`A-Za-z0-9-_.~` becomes `%XX`, UTF-8 byte-wise) — no network requests
-and no suggestions while typing. Enabling the fallback on the search
-engine (`launcher_search_set_web_fallback_enabled`) synthesises a
-WEB result (`Search Google for "…"`) only when no local
-exact/prefix-tier match exists, always ranked after local results
-(with a reserved top-K slot so a full list of weak matches can't
-crowd it out). A leading `?` forces the web result to the front for
-the stripped term (locals still search the stripped term below it).
-`launcher_web_open_url` opens the system browser via `xdg-open`
-(`posix_spawnp`, argv only) and is used for Google activation by
-both the CLI harness and the daemon. Covered by
-`tests/test_web.c`.
-
-## Daemon and IPC (`src/daemon/`, `src/common/ipc_frame.c`, `src/client/ipc_client.c`)
-
-`schnelld` is the long-lived per-user service (plan §5.1): it owns
-the index system, application catalogue and search engine (calculator
-and Google fallback enabled, 8 results), registers candidates and
-reloads them whenever the index snapshot generation changes (same
-pattern as the CLI harness below), and serves **one UI client at a
-time** over a local Unix socket — accept → serve until disconnect →
-next. The wire protocol (`launcher/ipc.h` documents the exact frame
-layout) is length-prefixed, versioned (protocol 1), hard-bounded
-(256 KiB frames, 4 KiB queries, 32 results, 16 KiB strings), carries
-client query **generations** (echoed in RESULTS/ACK/ERROR; the daemon
-maps client generations to engine generations and superseded queries
-never produce results), and the socket file is created mode 0700.
-Messages: HELLO/HELLO_ACK, QUERY, RESULTS (type, candidate id,
-display-ready title/subtitle, action text), ACTIVATE → ACK/ERROR,
-PING → STATUS. Activation is dispatched **on the daemon** against
-its own cached last-results (apps via `launcher_application_launch`,
-files via `posix_spawnp xdg-open` argv, calculator ACKs the exact
-formatted value for the UI to copy, web via the default browser (xdg-open) — see below);
-stale or unknown activations get an ERROR reply.
-
-Google activation opens the built URL in the system default
-browser: the daemon calls `launcher_web_open_url` (`xdg-open` via
-`posix_spawnp`, argv only, http(s)-validated). The URL is never part
-of a shell string, and nothing is opened while typing. Covered by
-`tests/test_ipc.c` (fake `xdg-open` capture script on PATH,
-socket-permission and malformed-frame checks, stale-generation
-rejection, and empty-PATH activation failure).
-
-## Wayland UI (`schnell`, `src/client/`, `src/ui/`)
-
-`schnell` is a short-lived native Wayland client (C17,
-wayland-client, `zwlr-layer-shell-unstable-v1` on the **overlay**
-layer so it stays above fullscreen windows on niri, xkbcommon,
-Cairo over double-buffered `wl_shm`, FreeType+fontconfig via
-cairo-ft for the single fixed font). The entire interface is one
-compact rectangle (~600 logical px, clamped to the output, height
-grows with results up to 8 visible rows then scrolls): a text input
-on top (placeholder "Search applications, files, calculate…"),
-result rows directly underneath (title + secondary line: generic/
-comment for apps, parent path for files, expression for the
-calculator, the Google prompt for web), selected row highlighted.
-No icons, no settings, no decoration.
-
-Keyboard is complete without a mouse: printable characters update
-the query and results **immediately** (one IPC QUERY per keystroke,
-never Enter-to-search, never debounced, results for obsolete
-generations are dropped in both daemon and UI), Backspace/Delete
-edit immediately, Up/Down move the selection (wrapping, following
-the scroll window; first result auto-selected), Enter activates,
-Escape closes. Ctrl+A selects all (next printable replaces),
-Ctrl+V pastes the Wayland selection (`wl_data_device` offers,
-`text/plain` preferred), Ctrl+C copies the selection/query, and
-calculator activation offers the formatted value as
-`text/plain;charset=utf-8` before closing. Note: on niri the
-selection is dropped when this short-lived client exits (the old
-clipboard content returns); the exact value is also printed to
-stderr so it is never lost. Activation failures (e.g. no
-browser available) are reported on stderr and the UI **stays open** so another
-result can be chosen. The Wayland event loop polls the display fd,
-the IPC socket fd and any clipboard-paste pipe together and never
-blocks on the daemon; auto-repeat is synthesized from
-`wl_keyboard.repeat_info`. The surface is centred on an output
-(first completed `wl_output`; core Wayland exposes no "focused
-output", so on multi-monitor setups this picks the first output,
-which is the focused one on typical single-output setups), handles
-integer output scale, output removal, and resize via layer-shell
-configure events.
-
-### Running it
+## Install
 
 ```sh
-make                                   # builds schnelld, schnell-cli and schnell (GUI when Wayland deps are present)
-./build/release/schnell               # opens the search surface (auto-starts schnelld if needed)
+git clone <repo-url> schnell && cd schnell
+make
+./build/release/schnell        # opens the search surface
 ```
 
-Bind it to a key in your compositor. For niri (`~/.config/niri/config.kdl`):
+`make` builds `schnelld` (daemon), `schnell-cli` (terminal harness) and, when
+the Wayland dependencies are present, the `schnell` GUI (see
+[Requirements](#requirements)).
+
+To install, keep `schnell` and `schnelld` **in the same directory**, since the
+client auto-starts the `schnelld` that sits next to it:
+
+```sh
+install -m755 build/release/schnell build/release/schnelld ~/.local/bin/
+```
+
+### Bind it to a key
+
+For niri (`~/.config/niri/config.kdl`):
 
 ```kdl
 binds {
@@ -291,11 +66,11 @@ binds {
 }
 ```
 
-The daemon auto-starts on demand: when the socket is missing or
-refused, the client spawns the sibling `schnelld` next to its own
-executable (`/proc/self/exe` directory, or `$LAUNCHER_DAEMON_BIN`)
-detached and retries for a few seconds while the empty UI is
-already on screen. Alternatively run it as a user service:
+### Daemon start-up
+
+By default you don't need to do anything. If the socket is missing, `schnell`
+spawns `schnelld` detached and retries for a few seconds, with the empty UI
+already on screen. To run the daemon as a user service instead:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -303,172 +78,172 @@ cp packaging/systemd/schnelld.service ~/.config/systemd/user/
 systemctl --user enable --now schnelld
 ```
 
-Environment variables: `LAUNCHER_SOCK` (IPC socket path, both
-sides), `LAUNCHER_DAEMON_BIN` (client auto-start override),
-`LAUNCHER_DB` / `LAUNCHER_ROOT` (daemon database/index root,
-inherited by an auto-started daemon). `schnelld` also accepts
-`--db`, `--root`, `--app-dir`, `--socket` flags.
+## Usage
 
-## CLI test interface (`tools/launcher_cli.c`)
+Open Schnell and start typing. The first result is pre-selected.
 
-`schnell-cli` wires the whole core together without the GUI:
-index system (restored snapshot immediately, background scan,
-watching), application discovery/registration, and the search
-engine with calculator + Google fallback enabled.
+| You type | You get |
+| --- | --- |
+| `firefox`, `term` | Matching applications (name, keywords, executable, aliases) |
+| `report pdf` | Matching indexed files and directories |
+| `2+2*3`, `(1+2)^3`, `7 % 3` | A calculator result (`+ - * / % ^`, parentheses, unary signs) |
+| text with no good local match | `Search Google for "…"` as the last result |
+| `?hello` | Forces the Google result to the top; local results still search `hello` |
+
+Enter activates the selected result: applications launch, files open with
+`xdg-open`, Google opens in your default browser, and calculator results copy
+the value. If activation fails (e.g. no browser available), the error goes to
+stderr and the UI stays open so you can pick another result.
+
+### Keybindings
+
+| Key | Action |
+| --- | --- |
+| Any printable key | Edit the query; results update immediately |
+| Backspace / Delete | Edit the query |
+| Up / Down | Move the selection (wraps around) |
+| Enter | Activate the selected result |
+| Escape | Close |
+| Ctrl+A | Select all (the next printable key replaces the query) |
+| Ctrl+C / Ctrl+V | Copy the query or selection / paste from the Wayland selection |
+
+## Configuration
+
+`schnelld` accepts flags, and some can also be set through environment variables
+that the auto-started daemon inherits:
+
+| Flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `--db` | `LAUNCHER_DB` | SQLite index database path |
+| `--root` | `LAUNCHER_ROOT` | Directory tree to index for file search |
+| `--app-dir` | n/a | XDG-style data directory to discover applications from (`<dir>/applications`) |
+| `--socket` | `LAUNCHER_SOCK` | IPC socket path (set it for both client and daemon) |
+| n/a | `LAUNCHER_DAEMON_BIN` | Client override for the `schnelld` binary to auto-start |
+
+<!-- TODO: document where users configure aliases, exclude patterns and
+     symlink-following, which the architecture doc describes at the library level. -->
+
+> **Naming note:** `Schnell` is the user-facing name. Internal headers
+> (`include/launcher/`), environment variables (`LAUNCHER_*`) and the CLI
+> harness source still use the `launcher` prefix.
+
+Run `schnelld --help` and `schnell --help` for the full option lists.
+
+## Benchmarks
+
+Measured on one machine (Celeron J1800, 2 cores, under load) against
+**Fuzzel 1.15** and **Rofi 2.1.2** with their normal user configs.
+
+| | Schnell | Fuzzel | Rofi |
+| --- | --- | --- | --- |
+| Warm first frame (median) | **58 ms** | 288 ms | 682 ms |
+| First frame, daemon stopped | 59 ms (results stream in) | n/a (no daemon) | n/a (no daemon) |
+| Response while typing | ~1–10 ms backend for most queries | ~290 ms frame | 373–687 ms frame |
+| Native indexed file search | **Yes** | No (external `find`/dmenu) | No (cwd browser only) |
+| Calculator + web fallback | Built in | No | No |
+| Memory while open | GUI ~11 MB RSS + daemon 16 MB PSS | 25 MB PSS | 38 MB PSS |
+| Idle CPU | <0.3% of one core | 0.00% | ~1% of one core |
+
+**Details and caveats**
+
+- Fuzzel/Rofi figures are their preset-filter GUI launches. Their result
+  lists were not read back, so **no ranking comparison is claimed**.
+- Schnell backend timings: `code` 6 ms, `terminal` 7 ms, `calc` 9 ms; worst
+  measured app query ~25 ms.
+- File search at 100k entries: rare or absent term ~3 ms, broad ~23 ms,
+  common token ~104–120 ms.
+- Ranking sanity checks: `code` → the "T3 Code" app first, `terminal` →
+  kitty/Foot first, `calculator` and `foot` → the matching app first.
+- Memory is quoted as RSS or PSS as measured; the daemon is the cost of being
+  always-on.
+
+In short: Schnell opens 5–12× faster than the incumbents, answers most queries
+in single-digit milliseconds and is the only one of the three with native indexed
+file search. The trade-offs are a small always-on daemon and slower
+common-token file queries at very large catalogues.
+
+## How it works
+
+```text
+  schnell (short-lived Wayland client)          schnelld (per-user daemon)
+  ┌──────────────────────────────┐   Unix     ┌──────────────────────────────┐
+  │ input · keyboard · rendering │◄──socket──►│ search engine (fzy + ranking)│
+  └──────────────────────────────┘  (IPC v1)  │ application catalogue        │
+                                              │ file index (SQLite + inotify)│
+                                              └──────────────────────────────┘
+```
+
+The daemon keeps the index, application catalogue and search engine warm, so
+the UI can appear in a few frames and stream results in. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module-by-module details
+(matcher, async engine, ranking, scanner, database, watcher, IPC protocol and UI).
+
+## Requirements
+
+- Linux
+- A C17 compiler (`cc` by default; GCC and Clang are supported)
+- GNU Make
+- SQLite 3 (core, daemon, CLI)
+
+For the `schnell` GUI additionally: `wayland-client`, `cairo`, `xkbcommon`,
+`freetype2`, `fontconfig`, `pixman-1`, `wayland-protocols` and
+`wayland-scanner` (all probed via pkg-config). If any are missing, `make` still
+builds the daemon, CLI and tests and prints a notice that the GUI was skipped.
+
+## Building and testing
+
+| Command | Effect |
+| --- | --- |
+| `make` | Build `schnelld`, `schnell-cli` and (when possible) `schnell` into `build/release/` |
+| `make debug` | Build with `-O0 -g` into `build/debug/` |
+| `make release` | Build optimized (`-O2 -DNDEBUG`) into `build/release/` |
+| `make ui` | Build only the `schnell` GUI |
+| `make cli` | Build `schnell-cli` |
+| `make test` | Build and run the unit tests |
+| `make cli-test` | Smoke-test the CLI against a temporary tree |
+| `make clean` | Remove `build/` |
+
+Use another compiler with `make CC=clang`. Debug and release use separate
+directories, so switching modes needs no `make clean`. Warnings are errors
+(`-Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion`).
+
+Sanitizer builds work by overriding `CFLAGS` (include `-pthread`):
 
 ```sh
-make cli
+# AddressSanitizer + UBSan
+make MODE=debug CFLAGS="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -pthread -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" test
+
+# ThreadSanitizer
+make MODE=debug CFLAGS="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -pthread -O1 -g -fsanitize=thread -fno-omit-frame-pointer" test
+```
+
+### Trying the core without the GUI
+
+`schnell-cli` wires up the index, applications and search engine in a terminal:
+
+```sh
 ./build/release/schnell-cli --wait-for-scan --query firefox
 printf '2+2\n?hello\n' | ./build/release/schnell-cli --stdin \
     --db /tmp/index.sqlite --root ~/src --app-dir ~/.local/share
 ./build/release/schnell-cli            # interactive terminal UI
 ```
 
-Queries update after every character (no Enter needed); each query
-prints its generation, elapsed ms, and ranked results
-(`type title - subtitle (score/relevance/tier)`) on stdout, while
-index/resource statistics (entries, watches, DB size, RSS, CPU,
-schema, scan timing) go to stderr. `--repeat N` adds a median/p95
-timing summary for benchmarks, `--wait-for-scan` makes runs
-deterministic, and interactive Enter prints an `ACTION …` line
-(launch/open/copy/open-url; actual execution only with
-`--execute`). `make cli-test` smoke-tests all sources together.
+Useful flags: `--repeat N` (median/p95 timings), `--wait-for-scan`
+(deterministic runs) and `--execute` (actually perform actions). Index and
+resource statistics go to stderr.
 
-### Unified ranking (`src/search/ranking.c`)
+## Contributing
 
-Applications, files/directories, calculator and web candidates share
-one result list (`launcher/result.h`: id, type, text/title/subtitle,
-fzy score, tier, relevance/usage scores, generation). Ordering is
-deterministic (plan §6.2/§3.7): web results always follow local ones;
-then tier (exact > prefix > subsequence over the best of
-title/basename/full text, so name matches beat path-only matches);
-then relevance (capped fzy quality + prefix/name/type bonuses from
-internally configurable `launcher_ranking_weights`, defaults in
-`config.h`); then a capped usage score (recency decay + diminishing
-frequency, max `LAUNCHER_RANK_MAX_USAGE_BOOST`) that can only break
-near-ties — it never crosses a tier; then raw fzy score and
-registration sequence. Duplicates (same type and case-insensitive
-text/title/subtitle) collapse to the best-ranked copy. Calculator
-results get the largest type bonus within their tier; turning all
-type bonuses off makes registration order decide instead. Dedicated
-coverage in `tests/test_ranking.c`; the bounded top-K size is
-configurable via `launcher_search_create(max_results)`.
-
-## Foundational utilities (`src/common/`)
-
-| Header | Contents |
-| --- | --- |
-| `launcher/common.h` | Error/ownership conventions followed by all utilities |
-| `launcher/memory.h` | Overflow-checked `calloc`/`realloc`/`strdup` wrappers |
-| `launcher/array.h` | Type-erased dynamic array (init/push/reserve/get/clear/deinit) |
-| `launcher/strbuf.h` | Always-NUL-terminated growable string buffer |
-| `launcher/string_util.h` | Prefix/suffix, ASCII case-insensitive eq, trim, `strndup` |
-| `launcher/logging.h` | Leveled logging to a caller-owned `FILE *` (default stderr) |
-| `launcher/time_util.h` | `CLOCK_MONOTONIC` timestamps for benchmarks |
-
-Conventions (full text in `common.h`): fallible functions return `bool`
-(false = failure, outputs unchanged) or NULL; allocation wrappers never
-abort; the only allocations are documented growth and the `*strdup`
-functions; deinit functions free owned memory, reset to the zero state,
-and are NULL/repeat-safe. Every utility is covered by a test suite in
-`tests/` (`test_memory`, `test_array`, `test_strbuf`, `test_string_util`,
-`test_logging`, `test_time`), run via `make test`.
-
-## Requirements
-
-- Linux
-- A C17 compiler (`cc` by default; GCC and Clang are both supported)
-- GNU Make
-- SQLite 3 (core/daemon/CLI)
-
-For the `schnell` GUI binary additionally: wayland-client, cairo,
-xkbcommon, freetype2, fontconfig, pixman-1, wayland-protocols and
-`wayland-scanner` (all probed via pkg-config; when they are missing
-`make` still builds the daemon, CLI and tests and prints a skip
-notice for the GUI). Fonts are rendered with FreeType+fontconfig
-through cairo-ft (one `sans` family at fixed sizes); the
-layer-shell protocol XML is vendored under `protocols/`.
-
-## Build and test commands
-
-| Command | Effect |
-| --- | --- |
-| `make` | Build `schnelld`, `schnell-cli` and (when Wayland deps are present) `schnell` (release mode: `build/release/`) |
-| `make debug` | Build with `-O0 -g` into `build/debug/` |
-| `make release` | Build optimized (`-O2 -DNDEBUG`) into `build/release/` |
-| `make ui` | Build just the `schnell` GUI binary |
-| `make test` | Build and run the unit tests (incl. `test_ipc`) |
-| `make cli` | Build `schnell-cli` (also built by plain `make`) |
-| `make cli-test` | Smoke-test the CLI against a temporary tree |
-| `make clean` | Remove all build output (`build/`) |
-
-Use another compiler with `make CC=clang`. Sanitizer builds work by
-overriding `CFLAGS` (include `-pthread`); pkg-config flags for the
-UI target are appended after `CFLAGS` in the UI rules, so they
-survive the override, e.g.:
-
-```sh
-make MODE=debug CFLAGS="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -pthread -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" test
-make MODE=debug CFLAGS="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -pthread -O1 -g -fsanitize=thread -fno-omit-frame-pointer" test
-```
-
-```sh
-./build/release/schnelld --help     # daemon options
-./build/release/schnell --help      # GUI client (opens the search surface with no arguments)
-```
-
-Debug and release builds use separate directories, so switching modes does
-not require `make clean`. Compiler warnings are treated as errors
-(`-Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion`, see `Makefile`),
-and header dependencies are tracked automatically (`-MMD -MP`).
-
-## Layout
-
-Repository layout:
-
-```text
-include/launcher/   public headers (config.h constants; common/memory/array/
-                    strbuf/string_util/logging/time_util for src/common/;
-                    matcher.h for the fzy-backed matcher)
-src/common/         foundational utilities: memory.c, array.c, strbuf.c,
-                    string_util.c, logging.c, time_util.c
-src/search/         matcher_fzy.c (fzy wrapper), engine.c (async worker,
-                    generation/cancellation, top-K), ranking.c (weights,
-                    bounded usage score)
-src/indexer/        scanner.c (traversal, parallel workers, async job),
-                    ignore.c (.gitignore/.ignore rules), database.c
-                    (SQLite storage), watcher.c (inotify updates),
-                    index_system.c (coordinated lifecycle)
-src/applications/   desktop_entry.c (spec parser), discovery.c (XDG
-                    precedence/filtering), application_index.c (records,
-                    engine registration), launch.c (field expansion +
-                    posix_spawn)
-src/calculator/     lexer.c, parser.c (bounded recursive descent),
-                    format.c (%.15g result formatting)
-src/web/            google_url.c (percent-encoded URL building,
-                    explicit-`?` detection, xdg-open spawning)
-src/daemon/         schnelld: main.c (entry/options), service.c
-                    (index+apps+engine wiring, activation dispatch),
-                    ipc_server.c (socket accept/serve loop)
-src/client/         launcher GUI entry point (main.c) and the
-                    non-blocking IPC client (ipc_client.c)
-src/ui/             Wayland UI: wayland.c (globals/outputs/main
-                    poll loop), layer_shell.c (overlay surface),
-                    keyboard.c (xkb, repeat, clipboard), input.c
-                    (query editing/selection), render.c (cairo/FreeType)
-src/common/         also ipc_frame.c (shared IPC framing codec)
-protocols/          vendored wlr-layer-shell-unstable-v1.xml
-                    (generated code lands in the build dir)
-vendor/fzy/         vendored fzy scoring code (MIT)
-tests/              unit tests, run via `make test` (incl. test_ipc.c)
-assets/             static assets
-packaging/systemd/  schnelld.service user-service file
-```
-
-Empty directories carry a `.gitkeep` and gain real code only in the
-milestone that implements them — no placeholder implementations.
+Run `make test` before sending changes, and ideally the ASan/UBSan and TSan
+builds above. Code is C17 with warnings as errors, no shell invocation for
+launching, and no per-keystroke allocation in the search hot path. Read
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first for the module layout and conventions.
 
 ## Licence
 
 GNU General Public License version 3 (see `LICENSE`).
-Third-party code: the vendored fzy scoring code under `vendor/` (MIT).
+Third-party code: the vendored [fzy](https://github.com/jhawthorn/fzy)
+scoring code under `vendor/fzy/` is MIT-licensed.
+GNU General Public License version 3 (see `LICENSE`).
+Third-party code: the vendored [fzy](https://github.com/jhawthorn/fzy)
+scoring code under `vendor/fzy/` is MIT-licensed.
