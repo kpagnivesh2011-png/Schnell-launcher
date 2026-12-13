@@ -159,6 +159,27 @@ bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
 bool launcher_search_clear_candidates(launcher_search_engine *engine);
 
 /*
+ * Apply a catalogue delta atomically (one lock hold; the daemon
+ * feeds it incremental index changes instead of clearing and
+ * re-registering the whole catalogue on every file change).
+ * Candidates whose id is in remove_ids are dropped; each upsert
+ * replaces the strings/type/usage of the candidate with that id
+ * (registration sequence preserved) or appends a new candidate
+ * when the id is unknown. Unknown removal ids are ignored.
+ * Removals settle before upserts for the same id (callers should
+ * keep the sets disjoint). If a replacement/removal frees blocks
+ * that published results pointed into, the published list is
+ * dropped (mirroring clear_candidates) and the caller re-submits
+ * its current query. False without changes while a search is
+ * actively scanning (retry when idle), on bad args, or on OOM
+ * during preparation.
+ */
+bool launcher_search_apply_catalogue_delta(
+	struct launcher_search_engine *engine, const uint64_t *remove_ids,
+	size_t remove_count, const launcher_candidate *upserts,
+	size_t upsert_count);
+
+/*
  * Submit a new query (the live-search entry point: call on every
  * keystroke, no Enter needed). Returns its generation (> 0), or 0 on
  * error (NULL args, allocation failure, engine stopping). The query
@@ -196,6 +217,19 @@ bool launcher_search_wait_idle(launcher_search_engine *engine);
 size_t launcher_search_max_results(const launcher_search_engine *engine);
 size_t launcher_search_candidate_count(launcher_search_engine *engine);
 uint64_t launcher_search_latest_generation(
+	const launcher_search_engine *engine);
+
+/*
+ * Notification fd for poll(): becomes readable whenever the worker
+ * publishes new results (and stays readable until drained with
+ * read()). Lets a serving loop sleep in poll() on the client socket
+ * plus this fd instead of waking on a timer to check for results.
+ * Draining is level-triggered-safe: read 8-byte words until EAGAIN.
+ * Returns -1 when notifications are unavailable (callers then fall
+ * back to their normal poll timeout). The fd is owned by the engine
+ * and must not be used after launcher_search_destroy().
+ */
+int launcher_search_notification_fd(
 	const launcher_search_engine *engine);
 
 #endif /* LAUNCHER_SEARCH_H */

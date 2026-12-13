@@ -58,7 +58,7 @@ typedef struct {
 	_Atomic size_t loops;
 	_Atomic size_t roots_failed;
 	_Atomic bool cancelled;
-	_Atomic bool *external_cancel; /* async job cancel flag, may be NULL */
+	const _Atomic bool *external_cancel; /* cancel flag, may be NULL */
 } scan_context;
 
 /* ---------------- small helpers ---------------- */
@@ -307,6 +307,7 @@ static bool append_entry(scan_context *ctx, char *path_owned,
 	entry.mtime_ns = time_ns_of(st);
 	entry.device_id = (uint64_t)st->st_dev;
 	entry.inode_number = (uint64_t)st->st_ino;
+	entry.id = 0;
 
 	pthread_mutex_lock(&ctx->mutex);
 	if (!launcher_array_push(ctx->out_entries, &entry)) {
@@ -564,7 +565,9 @@ static bool scan_internal(const launcher_scan_config *config,
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.config = config;
 	ctx.out_entries = out_entries;
-	ctx.external_cancel = external_cancel;
+	ctx.external_cancel = external_cancel != NULL
+				       ? external_cancel
+				       : config->cancel_requested;
 	atomic_init(&ctx.scanned, 0);
 	atomic_init(&ctx.indexed, 0);
 	atomic_init(&ctx.directories, 0);

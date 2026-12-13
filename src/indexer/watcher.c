@@ -828,6 +828,7 @@ static bool upsert_single(launcher_watcher *watcher, const char *path,
 	entry.mtime_ns = time_ns_of(st);
 	entry.device_id = (uint64_t)st->st_dev;
 	entry.inode_number = (uint64_t)st->st_ino;
+	entry.id = 0;
 
 	ok = launcher_array_init(&one, sizeof(launcher_index_entry)) &&
 	     launcher_array_push(&one, &entry) &&

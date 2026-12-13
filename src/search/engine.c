@@ -15,7 +15,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "launcher/array.h"
 #include "launcher/calculator.h"
@@ -36,6 +38,16 @@ typedef struct {
 	void *block;	 /* one allocation holding all three strings */
 	uint64_t use_count;
 	int64_t last_used_unix_ns;
+	/* Registration-time metadata (computed once, not per query):
+	 * basename byte offset into text, field-equality flags
+	 * (bit0 title==text, bit1 title==basename), and a capped
+	 * alphanumeric character-count signature over text+title
+	 * (2 bits per letter/digit, counts capped at 3) used as a
+	 * provably-safe candidate pre-filter. */
+	size_t basename_offset;
+	uint64_t letter_counts;
+	uint64_t digit_counts;
+	uint8_t field_flags;
 } stored_candidate;
 
 struct launcher_search_engine {
@@ -68,6 +80,12 @@ struct launcher_search_engine {
 	size_t worker_count;
 	launcher_result *published_results;
 	size_t published_count;
+	/* Highlight positions scratch, ping-ponged with the result
+	 * arrays on publish (segment per result slot). */
+	size_t *worker_positions;
+	size_t worker_positions_cap;
+	size_t *published_positions;
+	size_t published_positions_cap;
 
 	bool calculator_enabled; /* guarded by mutex, read by worker */
 	/* ping-pong with worker/published results on publish */
@@ -83,6 +101,7 @@ struct launcher_search_engine {
 
 	_Atomic uint64_t latest_generation;
 	_Atomic bool shutdown_requested;
+	int notify_fd; /* eventfd signalled on publish; -1 if unavailable */
 };
 
 /* ---------------- ranking (bounded top-K, no allocation) ---------------- */
@@ -93,6 +112,66 @@ static char ascii_lower(unsigned char c)
 		return (char)(c + ('a' - 'A'));
 	}
 	return (char)c;
+}
+
+/* Fold one byte for signature purposes: 'A'-'Z' -> 'a'-'z', else
+ * unchanged (matches the matcher's ASCII case-insensitivity). */
+static unsigned char signature_fold(unsigned char c)
+{
+	return (unsigned char)ascii_lower(c);
+}
+
+static void signature_add_char(uint64_t *letter_counts,
+			       uint64_t *digit_counts, unsigned char c)
+{
+	unsigned char folded = signature_fold(c);
+
+	if (folded >= 'a' && folded <= 'z') {
+		unsigned shift = (unsigned)(folded - 'a') * 2U;
+		uint64_t count = (*letter_counts >> shift) & UINT64_C(3);
+
+		if (count < 3) {
+			*letter_counts += UINT64_C(1) << shift;
+		}
+	} else if (folded >= '0' && folded <= '9') {
+		unsigned shift = (unsigned)(folded - '0') * 2U;
+		uint64_t count = (*digit_counts >> shift) & UINT64_C(3);
+
+		if (count < 3) {
+			*digit_counts += UINT64_C(1) << shift;
+		}
+	}
+}
+
+static void signature_add_text(const char *text, uint64_t *letter_counts,
+			       uint64_t *digit_counts)
+{
+	const unsigned char *p = (const unsigned char *)text;
+
+	while (*p != '\0') {
+		signature_add_char(letter_counts, digit_counts, *p);
+		p++;
+	}
+}
+
+/* Byte offset of the basename within text (same semantics as
+ * basename_start() below, computed once at registration). */
+static size_t basename_offset_of(const char *text)
+{
+	const char *end = text + strlen(text);
+	const char *p = end;
+	const char *slash = NULL;
+	const char *q;
+
+	while (p > text && p[-1] == '/') {
+		p--;
+	}
+	for (q = text; q < p; q++) {
+		if (*q == '/') {
+			slash = q;
+		}
+	}
+	return slash != NULL ? (size_t)(slash + 1 - text) : 0;
 }
 
 static bool starts_with_ignore_case(const char *s, const char *prefix)
@@ -139,12 +218,22 @@ static bool ranks_before(const launcher_result *a, const launcher_result *b)
 }
 
 /* Duplicate identity: same provider type and case-insensitive
- * text/title/subtitle. The best-ranked copy wins (see topk_insert). */
+ * text/title/subtitle. The best-ranked copy wins (see topk_insert).
+ * Order is cheapest/most-discriminating first: stable-id fast path
+ * (ids are unique per registered candidate and synthesized ids 0 /
+ * UINT64_MAX are excluded), then the short title, then text and
+ * subtitle. Conjunction order does not change the meaning. */
 static bool same_identity(const launcher_result *a, const launcher_result *b)
 {
-	return a->type == b->type &&
+	if (a->type != b->type) {
+		return false;
+	}
+	if (a->candidate_id != 0 && a->candidate_id != UINT64_MAX &&
+	    a->candidate_id == b->candidate_id) {
+		return true;
+	}
+	return launcher_str_eq_ignore_ascii_case(a->title, b->title) &&
 	       launcher_str_eq_ignore_ascii_case(a->text, b->text) &&
-	       launcher_str_eq_ignore_ascii_case(a->title, b->title) &&
 	       launcher_str_eq_ignore_ascii_case(a->subtitle, b->subtitle);
 }
 
@@ -155,7 +244,26 @@ static void topk_insert(launcher_result *results, size_t *count,
 	size_t move_to;
 	size_t i;
 
-	/* Deduplicate against the current list first: a better-ranked
+	/* Rank position first (numeric compares only): when the
+	 * list is full and the candidate ranks after every
+	 * incumbent it cannot enter the top-K — nor replace a
+	 * duplicate, since any duplicate incumbent ranks before it
+	 * by definition of the total order. Only candidates that
+	 * can actually enter pay for string dedup. This is the
+	 * broad-query fast path: once the top-K fills with strong
+	 * matches, later matches are rejected in a few compares. */
+	pos = *count;
+	for (i = 0; i < *count; i++) {
+		if (ranks_before(candidate, &results[i])) {
+			pos = i;
+			break;
+		}
+	}
+	if (pos == *count && *count == capacity) {
+		return;
+	}
+
+	/* Deduplicate against the current list: a better-ranked
 	 * copy replaces the earlier one, a worse copy is dropped. */
 	for (i = 0; i < *count; i++) {
 		if (same_identity(candidate, &results[i])) {
@@ -172,16 +280,13 @@ static void topk_insert(launcher_result *results, size_t *count,
 		}
 	}
 
-	/* pos must be computed after any dedup removal changed *count. */
+	/* pos must be recomputed after any dedup removal. */
 	pos = *count;
 	for (i = 0; i < *count; i++) {
 		if (ranks_before(candidate, &results[i])) {
 			pos = i;
 			break;
 		}
-	}
-	if (pos == *count && *count == capacity) {
-		return;
 	}
 	move_to = *count < capacity ? *count : capacity - 1;
 	for (i = move_to; i > pos; i--) {
@@ -294,6 +399,7 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	} matched_scores[3];
 	bool any = false;
 	bool best_is_name = false;
+	int best_field = 0;
 	double best_score = 0.0;
 	double quality;
 	int tier = 1;
@@ -303,25 +409,33 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	is_name_field[0] = false;
 	fields[1] = cand->title;
 	is_name_field[1] = true;
-	fields[2] = basename_start(cand->text);
+	fields[2] = cand->text + cand->basename_offset;
 	is_name_field[2] = true;
 
 	for (f = 0; f < 3; f++) {
 		double field_score = 0.0;
 		bool field_matched = false;
-		int p;
+		bool reused = false;
 
-		/* Reuse the score when a field repeats an earlier string
-		 * (common: title == text, or title == basename). The
-		 * name-field bonus below still applies per field. */
-		for (p = 0; p < f; p++) {
-			if (strcmp(fields[p], fields[f]) == 0) {
-				field_matched = matched_scores[p].matched;
-				field_score = matched_scores[p].score;
-				break;
-			}
+		/* Reuse the score when a field repeats an earlier
+		 * string (common: title == text, title == basename,
+		 * or basename == whole text). Equality was computed
+		 * once at registration (field_flags). The name-field
+		 * bonus below still applies per field. */
+		if (f == 1 && (cand->field_flags & 1U) != 0) {
+			field_matched = matched_scores[0].matched;
+			field_score = matched_scores[0].score;
+			reused = true;
+		} else if (f == 2 && cand->basename_offset == 0) {
+			field_matched = matched_scores[0].matched;
+			field_score = matched_scores[0].score;
+			reused = true;
+		} else if (f == 2 && (cand->field_flags & 2U) != 0) {
+			field_matched = matched_scores[1].matched;
+			field_score = matched_scores[1].score;
+			reused = true;
 		}
-		if (p == f) {
+		if (!reused) {
 			if (!launcher_matcher_score(query, fields[f],
 						    &field_score)) {
 				matched_scores[f].matched = false;
@@ -346,6 +460,7 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 		     !best_is_name)) {
 			best_score = field_score;
 			best_is_name = is_name_field[f];
+			best_field = f;
 		}
 		any = true;
 		/* An exact name-field match cannot be beaten: tier 3,
@@ -376,6 +491,9 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	out->usage_score = launcher_ranking_usage_score(
 		&engine->ranking_weights, cand->use_count,
 		cand->last_used_unix_ns, now_unix_ns);
+	out->match_field = best_field;
+	out->match_positions = NULL; /* filled for finalists in run_search */
+	out->match_count = 0;
 	return true;
 }
 
@@ -387,6 +505,76 @@ static int64_t wall_clock_unix_ns(void)
 		return 0;
 	}
 	return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+/*
+ * Candidate pre-filter signature check. For a candidate to match,
+ * some single field must contain the query as a subsequence, so
+ * that field's folded alphanumeric counts are component-wise >=
+ * the query's. The candidate signature sums text+title counts
+ * (each >= any single field among text/title/basename, since the
+ * basename is a substring of text), hence query counts exceeding
+ * the signature prove no field can match. Counts are capped at
+ * 3 on both sides, which preserves the implication (a capped
+ * requirement above a capped count implies the true count is
+ * below the true requirement). Non-alphanumeric query bytes are
+ * ignored by the filter (they only weaken it, never falsify).
+ */
+typedef struct {
+	uint8_t required[36]; /* capped at 3, index 0-25 letters, 26-35 digits */
+	uint8_t distinct[36];
+	size_t distinct_count;
+} query_signature;
+
+static void query_signature_build(const char *query, query_signature *out)
+{
+	const unsigned char *p = (const unsigned char *)query;
+	size_t i;
+
+	memset(out, 0, sizeof(*out));
+	while (*p != '\0') {
+		unsigned char folded = signature_fold(*p);
+		size_t index = 36;
+
+		if (folded >= 'a' && folded <= 'z') {
+			index = (size_t)(folded - 'a');
+		} else if (folded >= '0' && folded <= '9') {
+			index = 26U + (size_t)(folded - '0');
+		}
+		if (index < 36 && out->required[index] < 3) {
+			out->required[index]++;
+		}
+		p++;
+	}
+	for (i = 0; i < 36; i++) {
+		if (out->required[i] > 0) {
+			out->distinct[out->distinct_count++] = (uint8_t)i;
+		}
+	}
+}
+
+static bool query_signature_passes(const stored_candidate *cand,
+				   const query_signature *signature)
+{
+	size_t i;
+
+	for (i = 0; i < signature->distinct_count; i++) {
+		size_t index = signature->distinct[i];
+		uint64_t available;
+
+		if (index < 26U) {
+			available = (cand->letter_counts >> (index * 2U)) &
+				    UINT64_C(3);
+		} else {
+			available = (cand->digit_counts >>
+				     ((index - 26U) * 2U)) &
+				    UINT64_C(3);
+		}
+		if (available < signature->required[index]) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* Scan the whole catalogue for the worker's current query. Fills
@@ -421,20 +609,82 @@ static bool run_search(struct launcher_search_engine *engine,
 	if (local_query[0] == '\0') {
 		return true; /* empty query: published empty result list */
 	}
-	now_unix_ns = wall_clock_unix_ns();
-	for (i = 0; i < total; i++) {
-		launcher_result result;
+	{
+		query_signature signature;
 
-		if ((i & 255U) == 0 && i != 0 &&
-		    !generation_is_current(engine, generation)) {
-			return false;
+		query_signature_build(local_query, &signature);
+		now_unix_ns = wall_clock_unix_ns();
+		for (i = 0; i < total; i++) {
+			launcher_result result;
+
+			if ((i & 255U) == 0 && i != 0 &&
+			    !generation_is_current(engine, generation)) {
+				return false;
+			}
+			if (!query_signature_passes(&candidates[i],
+						    &signature)) {
+				continue;
+			}
+			if (!evaluate_candidate(engine, local_query,
+						generation, now_unix_ns,
+						&candidates[i], &result)) {
+				continue;
+			}
+			topk_insert(engine->worker_results,
+				    &engine->worker_count,
+				    engine->max_results, &result);
 		}
-		if (!evaluate_candidate(engine, local_query, generation, now_unix_ns,
-					&candidates[i], &result)) {
-			continue;
+	}
+
+	/* Highlight positions for finalist locals only: at most
+	 * max_results positions computations per query, never per
+	 * candidate. Segment pointers travel with their result
+	 * struct through the synthesized insertions below. */
+	if (engine->worker_count > 0) {
+		size_t query_len = strlen(local_query);
+		size_t needed = engine->worker_count * query_len;
+
+		if (needed > engine->worker_positions_cap) {
+			size_t *grown = realloc(engine->worker_positions,
+						needed * sizeof(*grown));
+
+			if (grown != NULL) {
+				engine->worker_positions = grown;
+				engine->worker_positions_cap = needed;
+			}
 		}
-		topk_insert(engine->worker_results, &engine->worker_count,
-			    engine->max_results, &result);
+		if (needed <= engine->worker_positions_cap) {
+			size_t result_index;
+
+			for (result_index = 0;
+			     result_index < engine->worker_count;
+			     result_index++) {
+				launcher_result *entry =
+					&engine->worker_results[result_index];
+				const char *field =
+					entry->match_field == 1
+						? entry->title
+						: entry->match_field == 2
+							? basename_start(
+								  entry->text)
+							: entry->text;
+				double score = 0.0;
+				size_t count = 0;
+				size_t *segment =
+					engine->worker_positions +
+					result_index * query_len;
+
+				entry->match_positions = NULL;
+				entry->match_count = 0;
+				if (field != NULL &&
+				    launcher_matcher_score_with_positions(
+					    local_query, field, &score,
+					    segment, query_len, &count)) {
+					entry->match_positions = segment;
+					entry->match_count = count;
+				}
+			}
+		}
 	}
 
 	/* Synthesized calculator result for live expressions. */
@@ -606,6 +856,19 @@ static void *worker_main(void *arg)
 			engine->published_count = engine->worker_count;
 			engine->worker_results = tmp;
 			engine->worker_count = tmp_count;
+			{
+				size_t *tmp_positions =
+					engine->published_positions;
+				size_t tmp_cap =
+					engine->published_positions_cap;
+
+				engine->published_positions =
+					engine->worker_positions;
+				engine->published_positions_cap =
+					engine->worker_positions_cap;
+				engine->worker_positions = tmp_positions;
+				engine->worker_positions_cap = tmp_cap;
+			}
 			engine->published_generation = generation;
 			spare_text = engine->calculator_published_text;
 			engine->calculator_published_text =
@@ -621,6 +884,18 @@ static void *worker_main(void *arg)
 			spare_title = engine->web_published_title;
 			engine->web_published_title = engine->web_worker_title;
 			engine->web_worker_title = spare_title;
+			/* Wake any poll()-based consumer (daemon serve
+			 * loop) immediately. Level-triggered eventfd:
+			 * the word stays queued until drained, so a
+			 * publish landing between the consumer's result
+			 * check and its poll() entry cannot be lost. */
+			if (engine->notify_fd >= 0) {
+				uint64_t word = 1;
+				ssize_t ignored =
+					write(engine->notify_fd, &word,
+					      sizeof(word));
+				(void)ignored;
+			}
 		}
 		pthread_cond_broadcast(&engine->done_cond);
 		pthread_mutex_unlock(&engine->mutex);
@@ -657,6 +932,8 @@ launcher_search_engine *launcher_search_create_with_weights(
 	}
 	engine->max_results = max_results;
 	engine->ranking_weights = *weights;
+	engine->notify_fd =
+		eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); /* -1: poll fallback */
 	atomic_init(&engine->latest_generation, 0);
 	atomic_init(&engine->shutdown_requested, false);
 	if (pthread_mutex_init(&engine->mutex, NULL) != 0) {
@@ -743,6 +1020,12 @@ void launcher_search_destroy(launcher_search_engine *engine)
 	launcher_strbuf_deinit(&engine->web_published_title);
 	free(engine->worker_results);
 	free(engine->published_results);
+	free(engine->worker_positions);
+	free(engine->published_positions);
+	if (engine->notify_fd >= 0) {
+		close(engine->notify_fd);
+		engine->notify_fd = -1;
+	}
 	if (engine->conds_ready) {
 		pthread_cond_destroy(&engine->work_cond);
 		pthread_cond_destroy(&engine->done_cond);
@@ -780,6 +1063,56 @@ bool launcher_search_start(launcher_search_engine *engine)
 
 /* ---------------- registration ---------------- */
 
+/* Copy one candidate spec into a fresh block and fill its
+ * registration-time metadata. id/type/sequence/use fields are
+ * left for the caller. False on overflow/OOM (nothing stored). */
+static bool candidate_block_alloc(const launcher_candidate *spec,
+				  stored_candidate *out)
+{
+	const char *text = spec->text != NULL ? spec->text : spec->title;
+	const char *title = spec->title != NULL ? spec->title : spec->text;
+	const char *subtitle = spec->subtitle != NULL ? spec->subtitle : "";
+	size_t text_len = strlen(text) + 1;
+	size_t title_len = strlen(title) + 1;
+	size_t subtitle_len = strlen(subtitle) + 1;
+	size_t total;
+	char *cursor;
+
+	if (text_len > SIZE_MAX - title_len ||
+	    text_len + title_len > SIZE_MAX - subtitle_len) {
+		return false;
+	}
+	total = text_len + title_len + subtitle_len;
+	out->block = malloc(total);
+	if (out->block == NULL) {
+		return false;
+	}
+	cursor = out->block;
+	memcpy(cursor, text, text_len);
+	out->text = cursor;
+	cursor += text_len;
+	memcpy(cursor, title, title_len);
+	out->title = cursor;
+	cursor += title_len;
+	memcpy(cursor, subtitle, subtitle_len);
+	out->subtitle = cursor;
+	out->basename_offset = basename_offset_of(out->text);
+	out->field_flags = 0;
+	if (strcmp(out->title, out->text) == 0) {
+		out->field_flags |= 1U;
+	}
+	if (strcmp(out->title, out->text + out->basename_offset) == 0) {
+		out->field_flags |= 2U;
+	}
+	out->letter_counts = 0;
+	out->digit_counts = 0;
+	signature_add_text(out->text, &out->letter_counts,
+			   &out->digit_counts);
+	signature_add_text(out->title, &out->letter_counts,
+			   &out->digit_counts);
+	return true;
+}
+
 bool launcher_search_register_collection(
 	struct launcher_search_engine *engine,
 	const launcher_candidate *candidates, size_t count)
@@ -809,36 +1142,12 @@ bool launcher_search_register_collection(
 	start_len = engine->candidates.len;
 	for (i = 0; i < count; i++) {
 		const launcher_candidate *spec = &candidates[i];
-		const char *text = spec->text != NULL ? spec->text : spec->title;
-		const char *title =
-			spec->title != NULL ? spec->title : spec->text;
-		const char *subtitle = spec->subtitle != NULL ? spec->subtitle : "";
-		size_t text_len = strlen(text) + 1;
-		size_t title_len = strlen(title) + 1;
-		size_t subtitle_len = strlen(subtitle) + 1;
-		size_t total;
 		stored_candidate stored;
-		char *cursor;
 
-		if (text_len > SIZE_MAX - title_len ||
-		    text_len + title_len > SIZE_MAX - subtitle_len) {
+		memset(&stored, 0, sizeof(stored));
+		if (!candidate_block_alloc(spec, &stored)) {
 			goto rollback;
 		}
-		total = text_len + title_len + subtitle_len;
-		stored.block = malloc(total);
-		if (stored.block == NULL) {
-			goto rollback;
-		}
-		cursor = stored.block;
-		memcpy(cursor, text, text_len);
-		stored.text = cursor;
-		cursor += text_len;
-		memcpy(cursor, title, title_len);
-		stored.title = cursor;
-		cursor += title_len;
-		memcpy(cursor, subtitle, subtitle_len);
-		stored.subtitle = cursor;
-
 		stored.id = spec->id;
 		stored.type = spec->type;
 		stored.sequence = engine->next_sequence;
@@ -926,6 +1235,221 @@ bool launcher_search_clear_candidates(launcher_search_engine *engine)
 	pthread_cond_broadcast(&engine->done_cond);
 	pthread_mutex_unlock(&engine->mutex);
 	return true;
+}
+
+/* ---------------- catalogue delta ---------------- */
+
+typedef struct {
+	uint64_t id;
+	int64_t value; /* -1 removal, >=0 prepared upsert index */
+	bool occupied;
+} delta_map_entry;
+
+typedef struct {
+	stored_candidate cand;
+	bool used;
+} prepared_candidate;
+
+static size_t delta_map_slot(size_t table_size, uint64_t id)
+{
+	uint64_t hash = id * UINT64_C(0x9E3779B97F4A7C15);
+
+	hash ^= hash >> 32;
+	return (size_t)(hash & (uint64_t)(table_size - 1));
+}
+
+static void delta_map_put(delta_map_entry *table, size_t table_size,
+			  uint64_t id, int64_t value)
+{
+	size_t slot = delta_map_slot(table_size, id);
+
+	while (table[slot].occupied && table[slot].id != id) {
+		slot = (slot + 1) % table_size;
+	}
+	table[slot].occupied = true;
+	table[slot].id = id;
+	table[slot].value = value;
+}
+
+static bool delta_map_get(const delta_map_entry *table, size_t table_size,
+			  uint64_t id, int64_t *out_value)
+{
+	size_t slot = delta_map_slot(table_size, id);
+
+	while (table[slot].occupied) {
+		if (table[slot].id == id) {
+			*out_value = table[slot].value;
+			return true;
+		}
+		slot = (slot + 1) % table_size;
+	}
+	return false;
+}
+
+bool launcher_search_apply_catalogue_delta(
+	struct launcher_search_engine *engine, const uint64_t *remove_ids,
+	size_t remove_count, const launcher_candidate *upserts,
+	size_t upsert_count)
+{
+	prepared_candidate *prepared = NULL;
+	delta_map_entry *table = NULL;
+	size_t table_size = 0;
+	size_t i;
+	bool invalidates_published = false;
+
+	if (engine == NULL || (remove_count > 0 && remove_ids == NULL) ||
+	    (upsert_count > 0 && upserts == NULL)) {
+		return false;
+	}
+	for (i = 0; i < upsert_count; i++) {
+		const launcher_candidate *spec = &upserts[i];
+
+		if ((spec->text == NULL && spec->title == NULL) ||
+		    (int)spec->type < (int)LAUNCHER_RESULT_APPLICATION ||
+		    (int)spec->type >= (int)LAUNCHER_RESULT_TYPE_COUNT) {
+			return false; /* validated before any change */
+		}
+	}
+	if (remove_count == 0 && upsert_count == 0) {
+		return true;
+	}
+
+	/* Prepare replacement blocks outside the lock (borrowed spec
+	 * strings stay owned by the caller for the whole call). */
+	if (upsert_count > 0) {
+		prepared = calloc(upsert_count, sizeof(*prepared));
+		if (prepared == NULL) {
+			return false;
+		}
+		for (i = 0; i < upsert_count; i++) {
+			const launcher_candidate *spec = &upserts[i];
+			stored_candidate *slot = &prepared[i].cand;
+
+			if (!candidate_block_alloc(spec, slot)) {
+				goto fail_prepared;
+			}
+			slot->id = spec->id;
+			slot->type = spec->type;
+			slot->use_count = spec->use_count;
+			slot->last_used_unix_ns = spec->last_used_unix_ns;
+		}
+	}
+	table_size = 16;
+	while (table_size < (remove_count + upsert_count) * 2U + 16U) {
+		table_size *= 2;
+	}
+	table = calloc(table_size, sizeof(*table));
+	if (table == NULL) {
+		goto fail_prepared;
+	}
+	for (i = 0; i < remove_count; i++) {
+		delta_map_put(table, table_size, remove_ids[i], -1);
+	}
+	for (i = 0; i < upsert_count; i++) {
+		/* Later duplicates of an id win. */
+		delta_map_put(table, table_size, prepared[i].cand.id,
+			      (int64_t)i);
+	}
+
+	pthread_mutex_lock(&engine->mutex);
+	if (engine->stopping || engine->searching) {
+		pthread_mutex_unlock(&engine->mutex);
+		goto fail_prepared;
+	}
+	if (!launcher_array_reserve(&engine->candidates, upsert_count)) {
+		pthread_mutex_unlock(&engine->mutex);
+		goto fail_prepared;
+	}
+	{
+		stored_candidate *stored = engine->candidates.data;
+		size_t write_index = 0;
+		size_t read_index;
+
+		for (read_index = 0; read_index < engine->candidates.len;
+		     read_index++) {
+			stored_candidate current = stored[read_index];
+			int64_t mapped = -1;
+			bool found = delta_map_get(table, table_size,
+						   current.id, &mapped);
+
+			if (found && mapped < 0) {
+				free(current.block);
+				invalidates_published = true;
+				continue;
+			}
+			if (found) {
+				prepared_candidate *prep =
+					&prepared[(size_t)mapped];
+
+				free(current.block);
+				invalidates_published = true;
+				current.block = prep->cand.block;
+				current.text = prep->cand.text;
+				current.title = prep->cand.title;
+				current.subtitle = prep->cand.subtitle;
+				current.type = prep->cand.type;
+				current.use_count = prep->cand.use_count;
+				current.last_used_unix_ns =
+					prep->cand.last_used_unix_ns;
+				current.basename_offset =
+					prep->cand.basename_offset;
+				current.field_flags = prep->cand.field_flags;
+				current.letter_counts =
+					prep->cand.letter_counts;
+				current.digit_counts =
+					prep->cand.digit_counts;
+				prep->cand.block = NULL;
+				prep->used = true;
+			}
+			stored[write_index++] = current;
+		}
+		engine->candidates.len = write_index;
+	}
+	for (i = 0; i < upsert_count; i++) {
+		prepared_candidate *prep = &prepared[i];
+		int64_t mapped = -1;
+		bool found;
+		stored_candidate *arr;
+
+		if (prep->used) {
+			continue;
+		}
+		found = delta_map_get(table, table_size, prep->cand.id,
+				      &mapped);
+		if (found && mapped != (int64_t)i) {
+			free(prep->cand.block); /* superseded duplicate */
+			prep->cand.block = NULL;
+			continue;
+		}
+		prep->cand.sequence = engine->next_sequence++;
+		arr = engine->candidates.data;
+		arr[engine->candidates.len++] = prep->cand; /* reserved */
+		prep->cand.block = NULL;
+		prep->used = true;
+	}
+	if (invalidates_published) {
+		/* Published results may point into freed blocks. */
+		engine->published_count = 0;
+		engine->worker_count = 0;
+		engine->published_generation =
+			engine->latest_generation_locked;
+		engine->consumed_generation = engine->published_generation;
+		pthread_cond_broadcast(&engine->done_cond);
+	}
+	pthread_mutex_unlock(&engine->mutex);
+	free(table);
+	free(prepared);
+	return true;
+
+fail_prepared:
+	if (prepared != NULL) {
+		for (i = 0; i < upsert_count; i++) {
+			free(prepared[i].cand.block);
+		}
+	}
+	free(prepared);
+	free(table);
+	return false;
 }
 
 /* ---------------- submit / collect ---------------- */
@@ -1079,4 +1603,9 @@ uint64_t launcher_search_latest_generation(
 		return 0;
 	}
 	return atomic_load(&engine->latest_generation);
+}
+
+int launcher_search_notification_fd(const launcher_search_engine *engine)
+{
+	return engine != NULL ? engine->notify_fd : -1;
 }

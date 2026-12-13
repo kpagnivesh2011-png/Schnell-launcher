@@ -83,6 +83,19 @@ static void clear_results(launcher_ipc_client *client)
 	client->has_results = false;
 }
 
+/* Drop every pending inbound slot from a previous session. */
+static void clear_pending_slots(launcher_ipc_client *client)
+{
+	clear_results(client);
+	free(client->ack_payload);
+	client->ack_payload = NULL;
+	client->has_ack = false;
+	free(client->error_message);
+	client->error_message = NULL;
+	client->has_error = false;
+	client->has_status = false;
+}
+
 void launcher_ipc_results_free(launcher_ipc_result *results, size_t count)
 {
 	size_t i;
@@ -310,14 +323,22 @@ bool launcher_ipc_client_try_connect(launcher_ipc_client *client,
 	}
 	if (client->fd >= 0 && client->disconnected) {
 		/* Allow reconnect (and a fresh auto-start attempt)
-		 * after the daemon went away mid-session. */
+		 * after the daemon went away mid-session. Reset ALL
+		 * session state: pending slots and any partially
+		 * buffered frame bytes from the dead connection must
+		 * never leak into the new session (stale RESULTS
+		 * arriving before the new HELLO_ACK are dropped by
+		 * the hello gate in handle_frame as well). */
 		close(client->fd);
 		client->fd = -1;
 		client->disconnected = false;
 		client->spawned = false;
 		client->server_max_results = 0;
+		client->hello_sent = false;
 		client->out_len = 0;
 		client->out_sent = 0;
+		clear_pending_slots(client);
+		launcher_ipc_receiver_reset(client->receiver);
 	}
 	if (client->fd >= 0) {
 		return true;
@@ -384,6 +405,13 @@ static void handle_results(launcher_ipc_client *client, uint64_t generation,
 			   const unsigned char *body, size_t body_len)
 {
 	launcher_ipc_reader reader;
+
+	/* Session gate: RESULTS are only valid after this
+	 * connection's HELLO_ACK. Anything arriving before it
+	 * belongs to a previous session and is dropped. */
+	if (client->server_max_results == 0) {
+		return;
+	}
 	uint32_t count = 0;
 	launcher_ipc_result *results = NULL;
 	uint32_t i;
@@ -461,6 +489,7 @@ static void handle_frame(launcher_ipc_client *client, uint8_t type,
 
 		if (launcher_ipc_reader_get_u32be(&reader, &max_results)) {
 			client->server_max_results = max_results;
+			clear_results(client);
 		}
 		break;
 	}

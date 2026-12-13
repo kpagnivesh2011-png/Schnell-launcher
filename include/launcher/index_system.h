@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "launcher/common.h"
+#include "launcher/database.h"
 #include "launcher/indexer.h"
 
 /*
@@ -45,10 +46,17 @@ typedef enum {
 	LAUNCHER_INDEX_SYSTEM_ERROR
 } launcher_index_system_state;
 
+/* Invoked on the coordinator thread after each generation bump.
+ * Must be quick and non-blocking (e.g. signal a condition). */
+typedef void (*launcher_index_system_change_callback)(
+	void *context, uint64_t snapshot_generation);
+
 typedef struct {
 	const char *db_path;	 /* required; parent dir must exist */
 	launcher_scan_config scan; /* roots, excludes, hidden/ignore policy */
 	bool refresh_on_start;	 /* background rescan on start (default on) */
+	launcher_index_system_change_callback change_callback; /* may be NULL */
+	void *change_context;
 } launcher_index_system_config;
 
 typedef struct {
@@ -102,6 +110,44 @@ void launcher_index_system_destroy(launcher_index_system *system);
  */
 bool launcher_index_system_snapshot(launcher_index_system *system,
 				    launcher_array *out_entries);
+
+/*
+ * Cheap generation/entry-count reads: mutex-only, no database or
+ * filesystem work. Safe on the daemon's result-serving hot path
+ * (unlike get_status, which measures RSS/CPU/DB size live).
+ */
+uint64_t launcher_index_system_snapshot_generation(
+	launcher_index_system *system);
+size_t launcher_index_system_indexed_entries(launcher_index_system *system);
+
+/*
+ * Changelog access (schema v2) for incremental consumers: the
+ * current revision is the last issued change seq; changes_since()
+ * replays entries after a consumed seq (path/deleted semantics
+ * as in launcher/database.h); prune_changes() acks consumption.
+ */
+bool launcher_index_system_current_revision(launcher_index_system *system,
+					    uint64_t *out_revision);
+bool launcher_index_system_changes_since(
+	launcher_index_system *system, uint64_t since_seq,
+	launcher_database_change_callback callback, void *context);
+bool launcher_index_system_prune_changes(launcher_index_system *system,
+					 uint64_t upto_seq);
+
+/* Owned point lookup by path (for resolving changelog upserts).
+ * Release with launcher_index_system_entry_info_clear(). */
+typedef struct {
+	uint64_t id;
+	char *path;     /* owned */
+	char *basename; /* owned */
+	launcher_entry_kind kind;
+} launcher_index_system_entry_info;
+
+bool launcher_index_system_lookup(launcher_index_system *system,
+				  const char *path,
+				  launcher_index_system_entry_info *out_info);
+void launcher_index_system_entry_info_clear(
+	launcher_index_system_entry_info *info);
 
 /* Point-in-time status incl. live resource measurements. */
 bool launcher_index_system_get_status(launcher_index_system *system,

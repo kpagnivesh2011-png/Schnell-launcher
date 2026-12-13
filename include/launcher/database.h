@@ -21,7 +21,7 @@
  * API call, rollback on any failure). The database is opened in WAL
  * mode with synchronous=NORMAL and a busy timeout.
  *
- * Schema (user_version = 1)
+ * Schema (user_version = 2; v1 databases migrate in place)
  *
  *   files(
  *     id            INTEGER PRIMARY KEY,  -- stable row id, survives updates
@@ -38,6 +38,19 @@
  *   )
  *   indexes: UNIQUE(path) [implicit], files_basename_idx(basename),
  *            files_parent_idx(parent_path), files_kind_idx(kind)
+ *   changes(seq INTEGER PRIMARY KEY, path TEXT NOT NULL,
+ *           deleted INTEGER NOT NULL)
+ *            -- append-only change log (v2): every write transaction
+ *            -- (upsert/delete/subtree-delete/move/clear) appends one
+ *            -- row per affected path in the SAME transaction, with
+ *            -- seq from the meta('rev') counter. deleted: 0 = upsert
+ *            -- (row fetchable by path), 1 = delete, 2 = reset marker
+ *            -- (path "", from clear()). Consumers track their last
+ *            -- consumed seq and page through changes_since() for
+ *            -- incremental catalogue deltas instead of full table
+ *            -- listings; prune_changes() drops consumed entries.
+ *   meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)
+ *            -- key 'rev' is the last issued change seq.
  *
  * kind stores launcher_entry_kind values (0 file, 1 directory,
  * 2 symlink, 3 other). The index is cache data (plan §7.1): it can
@@ -45,13 +58,13 @@
  * the in-memory catalogue is derived from (§7.3).
  *
  * Initialisation, migration, recovery
- * - A missing/empty database is created at schema version 1.
+ * - A missing/empty database is created at schema version 2.
  * - user_version tracks the schema: opening runs the migration
- *   steps needed to reach the current version (today only
- *   0 -> 1, create schema). Future migrations append steps here.
+ *   steps needed to reach the current version (0 -> 2 create,
+ *   1 -> 2 add changelog/meta). Future migrations append here.
  * - A database from a NEWER version is refused (NULL) untouched.
  * - Corruption (bad header, failed integrity check, or a schema
- *   that does not match version 1) is recovered by renaming the
+ *   that does not match its version) is recovered by renaming the
  *   file to `<path>.corrupt` (or `.corrupt-N`) and starting fresh;
  *   launcher_database_recovered_corruption() then reports true.
  *   The corrupt bytes are preserved for inspection.
@@ -154,5 +167,32 @@ bool launcher_database_list(launcher_database *db,
 
 /* Row count. False (and *out_count untouched) on error. */
 bool launcher_database_count(launcher_database *db, size_t *out_count);
+
+/* One changelog entry (see schema notes). `path` borrows into
+ * SQLite row storage during the callback. deleted: 0 upsert,
+ * 1 delete, 2 reset marker. */
+typedef struct {
+	uint64_t seq;
+	const char *path;
+	int deleted;
+} launcher_database_change;
+
+typedef void (*launcher_database_change_callback)(
+	void *context, const launcher_database_change *change);
+
+/* Last issued change seq (meta rev counter). False on error. */
+bool launcher_database_current_revision(launcher_database *db,
+					uint64_t *out_revision);
+
+/* Invoke callback for every change with seq > since_seq, in seq
+ * order. The callback must not call back into this handle. */
+bool launcher_database_changes_since(
+	launcher_database *db, uint64_t since_seq,
+	launcher_database_change_callback callback, void *context);
+
+/* Drop changelog entries with seq <= upto_seq (consumer ack).
+ * No new changelog entries are produced. */
+bool launcher_database_prune_changes(launcher_database *db,
+				     uint64_t upto_seq);
 
 #endif /* LAUNCHER_DATABASE_H */

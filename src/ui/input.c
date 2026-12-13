@@ -232,7 +232,7 @@ size_t ui_visible_rows(const launcher_ui *ui)
 	return visible;
 }
 
-void ui_input_move_selection(launcher_ui *ui, int delta)
+static void move_selection_mode(launcher_ui *ui, int delta, bool wrap)
 {
 	long next;
 
@@ -241,9 +241,9 @@ void ui_input_move_selection(launcher_ui *ui, int delta)
 	}
 	next = (long)ui->selected + (long)delta;
 	if (next < 0) {
-		next = (long)ui->result_count - 1; /* wrap */
+		next = wrap ? (long)ui->result_count - 1 : 0;
 	} else if (next >= (long)ui->result_count) {
-		next = 0; /* wrap */
+		next = wrap ? 0 : (long)ui->result_count - 1;
 	}
 	ui->selected = (size_t)next;
 	if (ui->selected < ui->scroll_offset) {
@@ -254,6 +254,18 @@ void ui_input_move_selection(launcher_ui *ui, int delta)
 			ui->selected - (size_t)UI_MAX_VISIBLE + 1;
 	}
 	ui_render_invalidate(ui);
+}
+
+/* Keyboard navigation wraps (existing behaviour). */
+void ui_input_move_selection(launcher_ui *ui, int delta)
+{
+	move_selection_mode(ui, delta, true);
+}
+
+/* Mouse-wheel navigation clamps at the ends. */
+void ui_input_move_selection_clamped(launcher_ui *ui, int delta)
+{
+	move_selection_mode(ui, delta, false);
 }
 
 void ui_input_apply_results(launcher_ui *ui, uint64_t generation,

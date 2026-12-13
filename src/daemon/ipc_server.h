@@ -21,4 +21,17 @@ bool launcher_ipc_server_serve(launcher_daemon_service *service,
 			       const char *socket_path,
 			       _Atomic bool *stop_requested);
 
+/*
+ * Split bind/serve: launcherd binds the socket first (clients
+ * connect into the backlog while the service initialises), then
+ * serves on the bound listener. close_listener cleans up when
+ * startup fails between the two.
+ */
+bool launcher_ipc_server_listen(const char *socket_path, int *out_listener);
+bool launcher_ipc_server_serve_on_listener(
+	launcher_daemon_service *service, int listener,
+	const char *socket_path, _Atomic bool *stop_requested);
+void launcher_ipc_server_close_listener(int listener,
+					const char *socket_path);
+
 #endif /* LAUNCHER_DAEMON_IPC_SERVER_H */

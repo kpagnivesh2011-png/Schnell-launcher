@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <stdatomic.h>
+
 #include "launcher/array.h"
 #include "launcher/common.h"
 
@@ -57,6 +59,8 @@ typedef struct {
 	int64_t mtime_ns;
 	uint64_t device_id;
 	uint64_t inode_number;
+	uint64_t id; /* database row id when loaded from a snapshot;
+		      0 for freshly scanned entries */
 } launcher_index_entry;
 
 typedef struct {
@@ -98,6 +102,11 @@ typedef struct {
 	launcher_scan_progress_callback progress;
 	void *progress_context;
 	size_t progress_interval;
+	/* Optional cooperative cancellation: when non-NULL and
+	 * *cancel_requested becomes true, the scan stops at the next
+	 * entry boundary and launcher_scan() returns false with
+	 * stats.cancelled set. NULL (the default) never cancels. */
+	const _Atomic bool *cancel_requested;
 } launcher_scan_config;
 
 /* Defaults: hidden included, ignore files respected, symlinked dirs

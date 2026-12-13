@@ -301,6 +301,15 @@ launcher_ipc_receiver *launcher_ipc_receiver_create(void)
 	return calloc(1, sizeof(struct launcher_ipc_receiver));
 }
 
+void launcher_ipc_receiver_reset(launcher_ipc_receiver *receiver)
+{
+	if (receiver == NULL) {
+		return;
+	}
+	receiver->len = 0;
+	receiver->frame_len = 0;
+}
+
 void launcher_ipc_receiver_destroy(launcher_ipc_receiver *receiver)
 {
 	if (receiver == NULL) {

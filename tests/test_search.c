@@ -255,11 +255,83 @@ static void test_large_and_deterministic(void)
 	launcher_search_destroy(second);
 }
 
+static void test_catalogue_delta_and_positions(void)
+{
+	launcher_search_engine *engine = launcher_search_create(8);
+	launcher_result results[8];
+	uint64_t generation = 0;
+	size_t count = 0;
+	size_t i;
+	uint64_t removals[] = {1}; /* Firefox */
+	launcher_candidate replacements[] = {
+		{.id = 6, .text = "Zebra Browser", .title = "Zebra Browser",
+		 .subtitle = "Stripes", .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = 7, .text = "docs/brandnew.txt", .title = "brandnew.txt",
+		 .subtitle = "docs", .type = LAUNCHER_RESULT_FILE},
+	};
+	uint64_t unknown[] = {9999};
+
+	CHECK(engine != NULL);
+	CHECK(launcher_search_register_collection(
+		engine, small_candidates,
+		sizeof(small_candidates) / sizeof(small_candidates[0])));
+	CHECK(launcher_search_start(engine));
+
+	/* Highlight positions: one per query byte, strictly
+	 * increasing, inside the reported match field. */
+	CHECK(launcher_search_submit(engine, "fire") != 0);
+	CHECK(next_results(engine, results, 8, &generation, &count));
+	CHECK(count >= 1);
+	if (count >= 1) {
+		const char *field = results[0].match_field == 1
+					    ? results[0].title
+					    : results[0].match_field == 2
+						      ? results[0].text
+						      : results[0].text;
+		size_t field_len = strlen(field);
+
+		CHECK(results[0].match_count == 4);
+		for (i = 0; i < results[0].match_count && i < 4; i++) {
+			CHECK(results[0].match_positions[i] < field_len);
+			if (i > 0) {
+				CHECK(results[0].match_positions[i] >
+				      results[0].match_positions[i - 1]);
+			}
+		}
+	}
+
+	/* Delta: remove id 1, replace id 6 in place, append id 7. */
+	CHECK(launcher_search_wait_idle(engine));
+	CHECK(launcher_search_apply_catalogue_delta(engine, removals, 1,
+						    replacements, 2));
+	CHECK(launcher_search_candidate_count(engine) == 6);
+	CHECK(launcher_search_apply_catalogue_delta(engine, unknown, 1,
+						    NULL, 0));
+	CHECK(launcher_search_candidate_count(engine) == 6);
+
+	/* Removed candidate no longer matches; replacement text does;
+	 * appended candidate is searchable. */
+	CHECK(launcher_search_submit(engine, "firefox") != 0);
+	CHECK(next_results(engine, results, 8, &generation, &count));
+	for (i = 0; i < count; i++) {
+		CHECK(results[i].candidate_id != 1);
+	}
+	CHECK(launcher_search_submit(engine, "zebra") != 0);
+	CHECK(next_results(engine, results, 8, &generation, &count));
+	CHECK(count >= 1 && results[0].candidate_id == 6);
+	CHECK(launcher_search_submit(engine, "brandnew") != 0);
+	CHECK(next_results(engine, results, 8, &generation, &count));
+	CHECK(count >= 1 && results[0].candidate_id == 7);
+
+	launcher_search_destroy(engine);
+}
+
 int main(void)
 {
 	test_small_engine();
 	test_rapid_supersede();
 	test_large_and_deterministic();
+	test_catalogue_delta_and_positions();
 
 	if (failures != 0) {
 		fprintf(stderr, "test_search: %d check(s) failed\n", failures);

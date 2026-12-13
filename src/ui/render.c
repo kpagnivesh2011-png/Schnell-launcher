@@ -23,6 +23,7 @@
 #include <cairo-ft.h>
 
 #include "launcher/logging.h"
+#include "launcher/matcher.h"
 
 #define COLOUR_BG_R 0.09
 #define COLOUR_BG_G 0.10
@@ -128,6 +129,12 @@ fallback:
 
 void ui_render_fini(launcher_ui *ui)
 {
+	free(ui->text_scratch);
+	ui->text_scratch = NULL;
+	ui->text_scratch_cap = 0;
+	free(ui->highlight_positions);
+	ui->highlight_positions = NULL;
+	ui->highlight_cap = 0;
 	if (ui->font_face != NULL) {
 		cairo_font_face_destroy(ui->font_face);
 		ui->font_face = NULL;
@@ -155,89 +162,265 @@ static void apply_font(cairo_t *cr, const launcher_ui *ui, double size)
 	}
 }
 
-static double text_width(cairo_t *cr, const launcher_ui *ui,
-			 const char *text, size_t len, double size)
+/* Reused scratch for cairo measurement: cairo's toy text API
+ * needs a NUL-terminated string, but measuring must not malloc
+ * per call (the old code did, per codepoint-step). One buffer in
+ * the ui struct grows to the longest measurement and is reused;
+ * measurement calls are never nested across a held pointer. */
+static bool scratch_ensure(launcher_ui *ui, size_t needed)
 {
-	char *copy;
+	char *grown;
+	size_t capacity;
+
+	if (needed <= ui->text_scratch_cap) {
+		return true;
+	}
+	capacity = ui->text_scratch_cap != 0 ? ui->text_scratch_cap : 256;
+	while (capacity < needed) {
+		capacity *= 2;
+	}
+	grown = realloc(ui->text_scratch, capacity);
+	if (grown == NULL) {
+		return false;
+	}
+	ui->text_scratch = grown;
+	ui->text_scratch_cap = capacity;
+	return true;
+}
+
+/* Width of text[0..len) plus an optional suffix, measured via
+ * the scratch buffer (left holding the measured string). */
+static double measure_parts(cairo_t *cr, const launcher_ui *ui,
+			    const char *text, size_t len,
+			    const char *suffix, size_t suffix_len,
+			    double size)
+{
 	cairo_text_extents_t extents;
 	double width;
+	launcher_ui *mutable_ui = (launcher_ui *)ui;
 
-	if (len == 0) {
+	if (len > SIZE_MAX - suffix_len - 1 ||
+	    !scratch_ensure(mutable_ui, len + suffix_len + 1)) {
 		return 0.0;
 	}
-	copy = malloc(len + 1);
-	if (copy == NULL) {
-		return 0.0;
+	memcpy(mutable_ui->text_scratch, text, len);
+	if (suffix_len > 0) {
+		memcpy(mutable_ui->text_scratch + len, suffix, suffix_len);
 	}
-	memcpy(copy, text, len);
-	copy[len] = '\0';
+	mutable_ui->text_scratch[len + suffix_len] = '\0';
 	apply_font(cr, ui, size);
-	cairo_text_extents(cr, copy, &extents);
+	cairo_text_extents(cr, mutable_ui->text_scratch, &extents);
 	width = extents.x_advance;
-	free(copy);
 	return width;
 }
 
-/* Copy of text ellipsised with "…" to fit max_width (caller frees). */
+static double text_width(cairo_t *cr, const launcher_ui *ui,
+			 const char *text, size_t len, double size)
+{
+	if (len == 0) {
+		return 0.0;
+	}
+	return measure_parts(cr, ui, text, len, NULL, 0, size);
+}
+
+static size_t utf8_prev_boundary(const char *text, size_t len, size_t pos)
+{
+	if (pos > len) {
+		pos = len;
+	}
+	while (pos > 0 && pos < len &&
+	       ((unsigned char)text[pos] & 0xC0) == 0x80) {
+		pos--;
+	}
+	return pos;
+}
+
+static size_t utf8_next_boundary(const char *text, size_t len, size_t pos)
+{
+	size_t next;
+
+	if (pos >= len) {
+		return len;
+	}
+	next = pos + 1;
+	while (next < len && ((unsigned char)text[next] & 0xC0) == 0x80) {
+		next++;
+	}
+	return next;
+}
+
+/* Copy of text ellipsised with "…" to fit max_width (caller
+ * frees). Binary search over codepoint boundaries (widths are
+ * monotonic in the kept prefix for positive glyph advances),
+ * measuring through the scratch buffer: O(log n) measurements,
+ * no per-measurement allocation. */
 static char *ellipsised(cairo_t *cr, const launcher_ui *ui,
 			const char *text, double size, double max_width)
 {
 	static const char ellipsis[] = "\xe2\x80\xa6";
-	size_t len;
-	size_t keep;
+	size_t len = strlen(text);
+	size_t lo;
+	size_t hi;
+	char *copy;
 
-	len = strlen(text);
 	if (text_width(cr, ui, text, len, size) <= max_width) {
-		char *copy = malloc(len + 1);
-
+		copy = malloc(len + 1);
 		if (copy != NULL) {
 			memcpy(copy, text, len + 1);
 		}
 		return copy;
 	}
-	keep = len;
-	while (keep > 0) {
-		char *candidate;
-		size_t candidate_len;
-		double width;
-
-		/* Step back one codepoint. */
-		keep--;
-		while (keep > 0 &&
-		       ((unsigned char)text[keep] & 0xC0) == 0x80) {
-			keep--;
-		}
-		candidate_len = keep + 3;
-		candidate = malloc(candidate_len + 1);
-		if (candidate == NULL) {
-			return NULL;
-		}
-		memcpy(candidate, text, keep);
-		memcpy(candidate + keep, ellipsis, 3);
-		candidate[candidate_len] = '\0';
-		width = text_width(cr, ui, candidate, candidate_len, size);
-		if (width <= max_width) {
-			return candidate;
-		}
-		free(candidate);
+	if (measure_parts(cr, ui, "", 0, ellipsis, 3, size) > max_width) {
+		return malloc(1); /* even "…" alone does not fit */
 	}
-	return malloc(1);
+	lo = 0; /* prefix+ellipsis fits (just checked) */
+	hi = len;
+	if (measure_parts(cr, ui, text, len, ellipsis, 3, size) <=
+	    max_width) {
+		hi = len; /* whole text + ellipsis fits (kerning edge) */
+		lo = len;
+	} else {
+		while (utf8_next_boundary(text, len, lo) < hi) {
+			size_t mid = utf8_prev_boundary(text, len,
+							(lo + hi) / 2);
+
+			if (mid <= lo) {
+				mid = utf8_next_boundary(text, len, lo);
+			}
+			if (mid >= hi) {
+				break;
+			}
+			if (measure_parts(cr, ui, text, mid, ellipsis, 3,
+					  size) <= max_width) {
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+	}
+	copy = malloc(lo + 4);
+	if (copy == NULL) {
+		return NULL;
+	}
+	memcpy(copy, text, lo);
+	memcpy(copy + lo, ellipsis, 3);
+	copy[lo + 3] = '\0';
+	return copy;
+}
+
+/* Highlight positions for one displayed field (query vs text),
+ * computed into the ui scratch. Returns the count (0 = none).
+ * Capped so a pathological paste cannot make per-frame DP
+ * allocation unbounded; overlong candidates simply skip. */
+static size_t compute_highlight_positions(launcher_ui *ui,
+					  const char *query,
+					  const char *text)
+{
+	size_t query_len = strlen(query);
+	double score = 0.0;
+	size_t count = 0;
+
+	if (query_len == 0 || query_len > 256 || text == NULL ||
+	    strlen(text) > 1024) {
+		return 0;
+	}
+	if (query_len > ui->highlight_cap) {
+		size_t *grown = realloc(ui->highlight_positions,
+					query_len * sizeof(*grown));
+
+		if (grown == NULL) {
+			return 0;
+		}
+		ui->highlight_positions = grown;
+		ui->highlight_cap = query_len;
+	}
+	if (!launcher_matcher_score_with_positions(
+		    query, text, &score, ui->highlight_positions,
+		    ui->highlight_cap, &count)) {
+		return 0;
+	}
+	return count;
 }
 
 static void draw_text(cairo_t *cr, const launcher_ui *ui, const char *text,
 		      double x, double baseline, double size, double max_width,
-		      double r, double g, double b, double a)
+		      double r, double g, double b, double a,
+		      const size_t *positions, size_t position_count)
 {
 	char *shown;
+	size_t shown_len;
+	size_t i;
+	double cursor_x;
 
 	shown = ellipsised(cr, ui, text, size, max_width);
 	if (shown == NULL) {
 		return;
 	}
+	shown_len = strlen(shown);
 	apply_font(cr, ui, size);
 	cairo_set_source_rgba(cr, r, g, b, a);
-	cairo_move_to(cr, x, baseline);
-	cairo_show_text(cr, shown);
+	if (positions == NULL || position_count == 0) {
+		cairo_move_to(cr, x, baseline);
+		cairo_show_text(cr, shown);
+		free(shown);
+		return;
+	}
+	/* Draw in same-highlight runs; matched codepoints (any
+	 * query byte position inside them) use the accent colour.
+	 * Positions index the original text; the ellipsised form
+	 * is its prefix, so indices map directly. */
+	cursor_x = x;
+	i = 0;
+	while (i < shown_len) {
+		size_t run_next = utf8_next_boundary(shown, shown_len, i);
+		size_t p;
+		bool highlighted = false;
+		double run_width;
+
+		for (p = 0; p < position_count; p++) {
+			if (positions[p] >= i && positions[p] < run_next) {
+				highlighted = true;
+				break;
+			}
+			if (positions[p] >= run_next) {
+				break;
+			}
+		}
+		while (run_next < shown_len) {
+			size_t next = utf8_next_boundary(shown, shown_len,
+							 run_next);
+			bool next_highlighted = false;
+
+			for (p = 0; p < position_count; p++) {
+				if (positions[p] >= run_next &&
+				    positions[p] < next) {
+					next_highlighted = true;
+					break;
+				}
+				if (positions[p] >= next) {
+					break;
+				}
+			}
+			if (next_highlighted != highlighted) {
+				break;
+			}
+			run_next = next;
+		}
+		run_width = text_width(cr, ui, shown + i, run_next - i, size);
+		if (highlighted) {
+			cairo_set_source_rgba(cr, 1.0, 0.72, 0.32, 1.0);
+		} else {
+			cairo_set_source_rgba(cr, r, g, b, a);
+		}
+		/* text_width left the run in the scratch buffer
+		 * (width 0 only on scratch OOM: skip the run). */
+		if (run_width > 0.0 && ui->text_scratch != NULL) {
+			cairo_move_to(cr, cursor_x, baseline);
+			cairo_show_text(cr, ui->text_scratch);
+		}
+		cursor_x += run_width;
+		i = run_next;
+	}
 	free(shown);
 }
 
@@ -272,7 +455,15 @@ static void buffer_release(void *data, struct wl_buffer *buffer)
 	if (info != NULL && info->ui != NULL && info->slot >= 0 &&
 	    info->slot < 2) {
 		info->ui->buffers[info->slot].busy = false;
-		info->ui->dirty = true;
+		/* A release alone is not a redraw request: only a
+		 * draw that was deferred for lack of a free buffer
+		 * becomes pending again. Setting dirty here
+		 * unconditionally self-sustains a repaint loop
+		 * (draw -> release -> dirty -> draw ...). */
+		if (info->ui->draw_deferred) {
+			info->ui->draw_deferred = false;
+			info->ui->dirty = true;
+		}
 	}
 }
 
@@ -304,6 +495,8 @@ static void slot_destroy(launcher_ui *ui, int slot)
 	ui->buffers[slot].busy = false;
 	ui->buffers[slot].width = 0;
 	ui->buffers[slot].height = 0;
+	ui->buffers[slot].buffer_height = 0;
+	ui->buffers[slot].scale = 0;
 	ui->buffers[slot].data_size = 0;
 }
 
@@ -315,19 +508,60 @@ void ui_render_buffers_reset(launcher_ui *ui)
 	ui->buffer_size_height = 0;
 }
 
-static bool slot_create(launcher_ui *ui, int slot, int width_px, int height_px,
-			int scale)
+/* Buffers are organised as max-height pools with cheap
+ * per-height wl_buffer views: the memfd/mmap/pool/cairo surface
+ * are created once at capacity height (input + 8 rows) for a
+ * given width/scale, and height changes (result-count growth)
+ * only swap the wl_buffer view (a single protocol object),
+ * instead of recreating both shm buffers per resize. The cairo
+ * surface is the capacity; drawing clips to the logical size
+ * and the attached view exposes exactly that region. */
+
+static bool slot_create_buffer_view(launcher_ui *ui, int slot,
+				    int view_height_px)
+{
+	int stride = ui->buffers[slot].width * 4;
+
+	if (ui->buffers[slot].pool == NULL || ui->buffers[slot].busy ||
+	    view_height_px <= 0 || view_height_px > ui->buffers[slot].height) {
+		return false;
+	}
+	if (ui->buffers[slot].buffer != NULL) {
+		wl_buffer_destroy(ui->buffers[slot].buffer);
+		ui->buffers[slot].buffer = NULL;
+		ui->buffers[slot].buffer_height = 0;
+	}
+	ui->buffers[slot].buffer = wl_shm_pool_create_buffer(
+		ui->buffers[slot].pool, 0, ui->buffers[slot].width,
+		view_height_px, stride, WL_SHM_FORMAT_ARGB8888);
+	if (ui->buffers[slot].buffer == NULL) {
+		return false;
+	}
+	wl_buffer_add_listener(ui->buffers[slot].buffer, &buffer_listener,
+			       ui->buffers[slot].listener_data);
+	ui->buffers[slot].buffer_height = view_height_px;
+	return true;
+}
+
+/* Create a capacity pool (destroying any previous contents; the
+ * caller ensured the slot is free) plus a view of view_height_px. */
+static bool slot_create_pool(launcher_ui *ui, int slot, int width_px,
+			     int cap_height_px, int view_height_px, int scale)
 {
 	size_t stride;
 	size_t size;
 	int fd;
+	ui_buffer_slot_info *info;
 
 	stride = (size_t)width_px * 4;
-	if (height_px <= 0 || stride / 4 != (size_t)width_px ||
-	    (size_t)height_px > SIZE_MAX / stride) {
+	if (width_px <= 0 || cap_height_px <= 0 || view_height_px <= 0 ||
+	    view_height_px > cap_height_px ||
+	    stride / 4 != (size_t)width_px ||
+	    (size_t)cap_height_px > SIZE_MAX / stride) {
 		return false;
 	}
-	size = stride * (size_t)height_px;
+	slot_destroy(ui, slot);
+	size = stride * (size_t)cap_height_px;
 	fd = memfd_create("launcher-ui", MFD_CLOEXEC);
 	if (fd < 0) {
 		return false;
@@ -344,36 +578,24 @@ static bool slot_create(launcher_ui *ui, int slot, int width_px, int height_px,
 		return false;
 	}
 	ui->buffers[slot].data_size = size;
-	ui->buffers[slot].pool = wl_shm_create_pool(ui->shm, fd,
-						    (int32_t)size);
+	ui->buffers[slot].pool =
+		wl_shm_create_pool(ui->shm, fd, (int32_t)size);
 	close(fd);
 	if (ui->buffers[slot].pool == NULL) {
 		slot_destroy(ui, slot);
 		return false;
 	}
-	ui->buffers[slot].buffer = wl_shm_pool_create_buffer(
-		ui->buffers[slot].pool, 0, width_px, height_px,
-		(int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-	if (ui->buffers[slot].buffer == NULL) {
+	info = malloc(sizeof(*info));
+	if (info == NULL) {
 		slot_destroy(ui, slot);
 		return false;
 	}
-	{
-		ui_buffer_slot_info *info = malloc(sizeof(*info));
-
-		if (info == NULL) {
-			slot_destroy(ui, slot);
-			return false;
-		}
-		info->ui = ui;
-		info->slot = slot;
-		ui->buffers[slot].listener_data = info;
-		wl_buffer_add_listener(ui->buffers[slot].buffer,
-				       &buffer_listener, info);
-	}
+	info->ui = ui;
+	info->slot = slot;
+	ui->buffers[slot].listener_data = info;
 	ui->buffers[slot].surface = cairo_image_surface_create_for_data(
 		ui->buffers[slot].data, CAIRO_FORMAT_ARGB32, width_px,
-		height_px, (int)stride);
+		cap_height_px, (int)stride);
 	if (ui->buffers[slot].surface == NULL ||
 	    cairo_surface_status(ui->buffers[slot].surface) !=
 		    CAIRO_STATUS_SUCCESS) {
@@ -381,19 +603,31 @@ static bool slot_create(launcher_ui *ui, int slot, int width_px, int height_px,
 		return false;
 	}
 	ui->buffers[slot].width = width_px;
-	ui->buffers[slot].height = height_px;
+	ui->buffers[slot].height = cap_height_px;
 	ui->buffers[slot].scale = scale;
 	ui->buffers[slot].busy = false;
-	return true;
+	ui->buffers[slot].buffer_height = 0;
+	return slot_create_buffer_view(ui, slot, view_height_px);
 }
 
+/* Pool reusable for this width/scale at at least this height? */
+static bool slot_matches_pool(const launcher_ui *ui, int slot, int width_px,
+			      int needed_height_px, int scale)
+{
+	return ui->buffers[slot].pool != NULL &&
+	       ui->buffers[slot].data != NULL &&
+	       ui->buffers[slot].width == width_px &&
+	       ui->buffers[slot].height >= needed_height_px &&
+	       ui->buffers[slot].scale == scale;
+}
+
+/* Drawable right now: matching pool plus a view at this height. */
 static bool slot_matches(const launcher_ui *ui, int slot, int width_px,
 			 int height_px, int scale)
 {
-	return ui->buffers[slot].buffer != NULL &&
-	       ui->buffers[slot].width == width_px &&
-	       ui->buffers[slot].height == height_px &&
-	       ui->buffers[slot].scale == scale;
+	return slot_matches_pool(ui, slot, width_px, height_px, scale) &&
+	       ui->buffers[slot].buffer != NULL &&
+	       ui->buffers[slot].buffer_height == height_px;
 }
 
 static bool ensure_buffers(launcher_ui *ui, int *out_scale)
@@ -401,8 +635,10 @@ static bool ensure_buffers(launcher_ui *ui, int *out_scale)
 	int scale = ui_surface_scale(ui);
 	int width_px;
 	int height_px;
+	int cap_height_px;
+	int max_height_px;
 	int i;
-	bool have_current = false;
+	bool created_pool = false;
 
 	if (scale < 1) {
 		scale = 1;
@@ -414,44 +650,37 @@ static bool ensure_buffers(launcher_ui *ui, int *out_scale)
 	}
 	width_px = ui->surf_width * scale;
 	height_px = ui->surf_height * scale;
+	max_height_px = (UI_INPUT_HEIGHT +
+			 UI_MAX_VISIBLE * UI_ROW_HEIGHT) *
+			scale;
+	cap_height_px = height_px > max_height_px ? height_px
+						  : max_height_px;
 	for (i = 0; i < 2; i++) {
-		if (slot_matches(ui, i, width_px, height_px, scale)) {
-			have_current = true;
-			break;
+		if (ui->buffers[i].busy) {
+			continue; /* compositor-owned: never touch */
 		}
-	}
-	if (!have_current) {
-		/* Size/scale changed (result count growth). The
-		 * currently displayed buffer stays busy until it is
-		 * replaced, so recreating only a *free* slot at the
-		 * new size and drawing into it is the way out;
-		 * requiring both slots free would deadlock resize. */
-		bool created = false;
-
-		for (i = 0; i < 2 && !created; i++) {
-			if (!ui->buffers[i].busy) {
-				slot_destroy(ui, i);
-				created = slot_create(ui, i, width_px,
-						      height_px, scale);
+		if (slot_matches_pool(ui, i, width_px, height_px, scale)) {
+			if (ui->buffers[i].buffer_height != height_px) {
+				(void)slot_create_buffer_view(ui, i,
+							      height_px);
 			}
+			continue;
 		}
-		if (!created) {
-			return false; /* retry when a buffer releases */
+		if (created_pool) {
+			continue; /* spread pool recreation over draws */
 		}
-		have_current = true;
-	}
-	/* Opportunistically rebuild a stale free slot too, restoring
-	 * double buffering at the new size. */
-	for (i = 0; i < 2; i++) {
-		if (!ui->buffers[i].busy &&
-		    !slot_matches(ui, i, width_px, height_px, scale)) {
-			slot_destroy(ui, i);
-			(void)slot_create(ui, i, width_px, height_px, scale);
-		}
+		created_pool = slot_create_pool(ui, i, width_px,
+						cap_height_px, height_px,
+						scale);
 	}
 	ui->buffer_size_width = ui->surf_width;
 	ui->buffer_size_height = ui->surf_height;
-	return have_current;
+	for (i = 0; i < 2; i++) {
+		if (slot_matches(ui, i, width_px, height_px, scale)) {
+			return true;
+		}
+	}
+	return false; /* retry when a buffer releases (draw_deferred) */
 }
 
 /* ---------------- drawing ---------------- */
@@ -464,25 +693,49 @@ void ui_render_invalidate(launcher_ui *ui)
 }
 
 /* Byte offset into the query where the visible window starts, so
- * the cursor stays visible in `avail` px. */
+ * the cursor stays visible in `avail` px. Binary search for the
+ * smallest codepoint boundary start <= cursor whose suffix fits
+ * (suffix widths shrink monotonically as the start advances). */
 static size_t query_display_start(cairo_t *cr, const launcher_ui *ui,
 				  double avail)
 {
 	const char *q = launcher_strbuf_cstr(&ui->query);
-	size_t start = 0;
+	size_t lo = 0; /* suffix from lo does not fit (checked below) */
+	size_t hi = ui->cursor; /* answer is in (lo, hi], or 0 */
 
-	while (start < ui->cursor &&
-	       text_width(cr, ui, q + start, ui->query.len - start, 17.0) >
-		       avail) {
-		size_t next = start + 1;
-
-		while (next < ui->query.len &&
-		       ((unsigned char)q[next] & 0xC0) == 0x80) {
-			next++;
-		}
-		start = next;
+	if (ui->cursor == 0 ||
+	    text_width(cr, ui, q, ui->query.len, 17.0) <= avail) {
+		return 0;
 	}
-	return start;
+	while (utf8_next_boundary(q, ui->query.len, lo) < hi) {
+		size_t mid = utf8_prev_boundary(q, ui->query.len,
+						(lo + hi) / 2);
+
+		if (mid <= lo) {
+			mid = utf8_next_boundary(q, ui->query.len, lo);
+		}
+		if (mid >= hi) {
+			break;
+		}
+		if (text_width(cr, ui, q + mid, ui->query.len - mid, 17.0) <=
+		    avail) {
+			hi = mid;
+		} else {
+			lo = mid;
+		}
+	}
+	/* hi is either feasible, or adjacent to lo (the first
+	 * feasible boundary or the cursor itself, matching the old
+	 * step-by-step scan's stopping point). */
+	if (hi < ui->cursor &&
+	    text_width(cr, ui, q + hi, ui->query.len - hi, 17.0) > avail) {
+		size_t next = utf8_next_boundary(q, ui->query.len, hi);
+
+		if (next <= ui->cursor) {
+			hi = next;
+		}
+	}
+	return hi;
 }
 
 void ui_render_draw(launcher_ui *ui)
@@ -504,23 +757,28 @@ void ui_render_draw(launcher_ui *ui)
 		return;
 	}
 	if (!ensure_buffers(ui, &scale)) {
-		ui->dirty = true; /* retry when a buffer releases */
+		/* No usable buffer right now: park the request in
+		 * draw_deferred. The buffer release path re-arms
+		 * dirty exactly once when a slot frees up. */
+		ui->dirty = false;
+		ui->draw_deferred = true;
 		return;
 	}
 	for (i = 0; i < 2; i++) {
 		if (!ui->buffers[i].busy &&
-		    ui->buffers[i].width == ui->surf_width * scale &&
-		    ui->buffers[i].height == ui->surf_height * scale &&
-		    ui->buffers[i].scale == scale) {
+		    slot_matches(ui, i, ui->surf_width * scale,
+				 ui->surf_height * scale, scale)) {
 			slot = i;
 			break;
 		}
 	}
 	if (slot < 0) {
-		ui->dirty = true;
+		ui->dirty = false;
+		ui->draw_deferred = true; /* retry on buffer release */
 		return;
 	}
 	ui->dirty = false;
+	ui->draw_deferred = false;
 	width = (double)ui->surf_width;
 	height = (double)ui->surf_height;
 
@@ -530,8 +788,13 @@ void ui_render_draw(launcher_ui *ui)
 		return;
 	}
 	cairo_scale(cr, (double)scale, (double)scale);
+	/* Clear only the logical region: the cairo surface is the
+	 * max-height capacity, the wl_buffer view may be shorter. */
+	cairo_rectangle(cr, 0.0, 0.0, width, height);
+	cairo_clip(cr);
 	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
 	cairo_paint(cr);
+	cairo_reset_clip(cr);
 	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
 	/* Container. */
@@ -559,7 +822,7 @@ void ui_render_draw(launcher_ui *ui)
 			draw_text(cr, ui, PLACEHOLDER, (double)UI_PADDING,
 				  baseline, 17.0, avail, COLOUR_PLACEHOLDER_R,
 				  COLOUR_PLACEHOLDER_R, COLOUR_PLACEHOLDER_R + 0.04,
-				  1.0);
+				  1.0, NULL, 0);
 		} else {
 			const char *q = launcher_strbuf_cstr(&ui->query);
 			size_t start = query_display_start(cr, ui, avail);
@@ -639,14 +902,27 @@ void ui_render_draw(launcher_ui *ui)
 			cairo_fill(cr);
 		}
 		if (result->subtitle != NULL && result->subtitle[0] != '\0') {
-			draw_text(cr, ui,
-				  result->title != NULL ? result->title : "",
+			const char *title_text =
+				result->title != NULL ? result->title : "";
+			size_t highlight = compute_highlight_positions(
+				ui, launcher_strbuf_cstr(&ui->query), title_text);
+
+			draw_text(cr, ui, title_text,
 				  (double)UI_PADDING, y0 + 22.0, 15.0, avail,
 				  COLOUR_TEXT_R, COLOUR_TEXT_G, COLOUR_TEXT_B,
-				  1.0);
+				  1.0,
+				  highlight != 0 ? ui->highlight_positions
+						 : NULL,
+				  highlight);
+			highlight = compute_highlight_positions(
+				ui, launcher_strbuf_cstr(&ui->query),
+				result->subtitle);
 			draw_text(cr, ui, result->subtitle, (double)UI_PADDING,
 				  y0 + 41.0, 12.0, avail, COLOUR_SUB_R,
-				  COLOUR_SUB_G, COLOUR_SUB_B, 1.0);
+				  COLOUR_SUB_G, COLOUR_SUB_B, 1.0,
+				  highlight != 0 ? ui->highlight_positions
+						 : NULL,
+				  highlight);
 		} else {
 			cairo_font_extents_t font_extents;
 			double baseline;
@@ -657,11 +933,22 @@ void ui_render_draw(launcher_ui *ui)
 				   (font_extents.ascent -
 				    font_extents.descent) /
 					   2.0;
-			draw_text(cr, ui,
-				  result->title != NULL ? result->title : "",
-				  (double)UI_PADDING, baseline, 15.0, avail,
-				  COLOUR_TEXT_R, COLOUR_TEXT_G, COLOUR_TEXT_B,
-				  1.0);
+			{
+				const char *title_text =
+					result->title != NULL ? result->title : "";
+				size_t highlight = compute_highlight_positions(
+					ui, launcher_strbuf_cstr(&ui->query),
+					title_text);
+
+				draw_text(cr, ui, title_text,
+					  (double)UI_PADDING, baseline, 15.0,
+					  avail, COLOUR_TEXT_R,
+					  COLOUR_TEXT_G, COLOUR_TEXT_B, 1.0,
+					  highlight != 0
+						  ? ui->highlight_positions
+						  : NULL,
+					  highlight);
+			}
 		}
 	}
 
@@ -671,6 +958,6 @@ void ui_render_draw(launcher_ui *ui)
 	wl_surface_attach(ui->surface, ui->buffers[slot].buffer, 0, 0);
 	wl_surface_damage_buffer(ui->surface, 0, 0,
 				 ui->buffers[slot].width,
-				 ui->buffers[slot].height);
+				 ui->buffers[slot].buffer_height);
 	wl_surface_commit(ui->surface);
 }

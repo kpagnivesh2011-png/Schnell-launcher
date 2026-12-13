@@ -163,6 +163,7 @@ int main(int argc, char **argv)
 	launcher_daemon_service_config config;
 	launcher_daemon_service *service = NULL;
 	char default_socket[512];
+	int listener = -1;
 	const char *socket_path;
 	int exit_code = 1;
 
@@ -174,6 +175,27 @@ int main(int argc, char **argv)
 	launcher_log_set_level(LAUNCHER_LOG_INFO);
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
+
+	/* Bind the IPC socket before service initialisation so a
+	 * GUI auto-started alongside us can connect (into the
+	 * listen backlog) immediately instead of after the whole
+	 * catalogue load; its HELLO is answered once we serve. */
+	if (opts.socket_path != NULL) {
+		socket_path = opts.socket_path;
+	} else if (launcher_ipc_socket_path(default_socket,
+					    sizeof(default_socket))) {
+		socket_path = default_socket;
+	} else {
+		fprintf(stderr, "launcherd: cannot determine socket path\n");
+		options_free(&opts);
+		return 1;
+	}
+	listener = -1;
+	if (!launcher_ipc_server_listen(socket_path, &listener)) {
+		fprintf(stderr, "launcherd: cannot bind %s\n", socket_path);
+		options_free(&opts);
+		return 1;
+	}
 
 	memset(&config, 0, sizeof(config));
 	config.db_path = opts.db_path;
@@ -189,26 +211,17 @@ int main(int argc, char **argv)
 	service = launcher_daemon_service_create(&config);
 	if (service == NULL) {
 		fprintf(stderr, "launcherd: startup failed\n");
+		launcher_ipc_server_close_listener(listener, socket_path);
 		options_free(&opts);
 		return 1;
 	}
 
-	if (opts.socket_path != NULL) {
-		socket_path = opts.socket_path;
-	} else if (launcher_ipc_socket_path(default_socket,
-					    sizeof(default_socket))) {
-		socket_path = default_socket;
-	} else {
-		fprintf(stderr, "launcherd: cannot determine socket path\n");
-		goto cleanup;
-	}
-
-	if (launcher_ipc_server_serve(service, socket_path,
-				      &stop_requested)) {
+	if (launcher_ipc_server_serve_on_listener(service, listener,
+						  socket_path,
+						  &stop_requested)) {
 		exit_code = 0;
 	}
 
-cleanup:
 	launcher_daemon_service_destroy(service);
 	options_free(&opts);
 	return exit_code;

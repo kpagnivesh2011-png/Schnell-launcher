@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "launcher/matcher.h"
 #include "launcher/search.h"
 #include "launcher/string_util.h"
 
@@ -406,6 +407,94 @@ static void test_configurable_weights(void)
 	CHECK(!launcher_ranking_weights_valid(NULL));
 }
 
+/* Broad one-character query over a few hundred candidates:
+ * early top-K rejection must preserve exact-first ordering,
+ * uniqueness and tiers (regression for the F5 fast path), and
+ * the signature pre-filter must never drop a true match. */
+static void test_broad_query(void)
+{
+	enum { N = 300 };
+	launcher_candidate *cands = calloc((size_t)N + 2, sizeof(*cands));
+	char (*texts)[64] = calloc((size_t)N + 2, sizeof(*texts));
+	launcher_result results[MAXR];
+	size_t count;
+	size_t i;
+	size_t j;
+	launcher_search_engine *engine;
+
+	CHECK(cands != NULL && texts != NULL);
+	if (cands == NULL || texts == NULL) {
+		free(cands);
+		free(texts);
+		return;
+	}
+	for (i = 0; i < (size_t)N; i++) {
+		snprintf(texts[i], sizeof(texts[i]), "files/item-%03zu.txt", i);
+		cands[i].id = (uint64_t)i + 1;
+		cands[i].text = texts[i];
+		cands[i].title = texts[i] + 6; /* basename */
+		cands[i].subtitle = "files";
+		cands[i].type = LAUNCHER_RESULT_FILE;
+	}
+	/* later duplicate of item-000 (registration sequence loses) */
+	snprintf(texts[N], sizeof(texts[N]), "files/item-000.txt");
+	cands[N].id = 9001;
+	cands[N].text = texts[N];
+	cands[N].title = texts[N] + 6;
+	cands[N].subtitle = "files";
+	cands[N].type = LAUNCHER_RESULT_FILE;
+	/* exact match for the broad query */
+	snprintf(texts[N + 1], sizeof(texts[N + 1]), "f");
+	cands[N + 1].id = 9002;
+	cands[N + 1].text = texts[N + 1];
+	cands[N + 1].title = texts[N + 1];
+	cands[N + 1].subtitle = "";
+	cands[N + 1].type = LAUNCHER_RESULT_FILE;
+
+	engine = make_engine(NULL, cands, (size_t)N + 2);
+	free(cands);
+	free(texts);
+	if (engine == NULL) {
+		return;
+	}
+
+	count = run_query(engine, "f", results);
+	CHECK(count == MAXR);
+	if (count >= 1) {
+		CHECK(results[0].candidate_id == 9002); /* exact tier 3 */
+		CHECK(results[0].rank_tier == 3);
+	}
+	for (i = 0; i < count; i++) {
+		CHECK(launcher_matcher_has_match("f", results[i].text) ||
+		      launcher_matcher_has_match("f", results[i].title));
+		if (i > 0) {
+			/* tiers never increase down the list (all local) */
+			CHECK(results[i].rank_tier <= results[i - 1].rank_tier);
+		}
+		for (j = i + 1; j < count; j++) {
+			CHECK(results[j].candidate_id != results[i].candidate_id);
+			CHECK(!same_identity(&results[i], &results[j]));
+		}
+	}
+
+	/* Narrow query still finds its target through the filter,
+	 * and the weaker later duplicate is deduplicated away. */
+	count = run_query(engine, "item-000", results);
+	CHECK(count >= 1);
+	CHECK(find_id(results, count, 1) >= 0);
+	CHECK(find_id(results, count, 9001) < 0);
+
+	/* Signature-filter safety spot checks. */
+	count = run_query(engine, "ITEM-299", results);
+	CHECK(count >= 1 && find_id(results, count, 300) >= 0);
+	count = run_query(engine, "zzzz", results);
+	CHECK(count == 0);
+	count = run_query(engine, "item-042/item", results);
+	CHECK(count == 0); /* no field contains it as a subsequence */
+
+	launcher_search_destroy(engine);
+}
+
 int main(void)
 {
 	test_tiers_and_types();
@@ -414,6 +503,7 @@ int main(void)
 	test_usage_is_bounded_tiebreak();
 	test_deduplication();
 	test_configurable_weights();
+	test_broad_query();
 
 	if (failures != 0) {
 		fprintf(stderr, "test_ranking: %d check(s) failed\n", failures);

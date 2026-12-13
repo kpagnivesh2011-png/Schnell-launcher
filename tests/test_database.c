@@ -211,7 +211,7 @@ static void test_crud_and_restart(const char *root, const char *db_path)
 	if (db == NULL) {
 		return;
 	}
-	CHECK(launcher_database_schema_version(db) == 1);
+	CHECK(launcher_database_schema_version(db) == 2);
 	CHECK(!launcher_database_recovered_corruption(db));
 	CHECK(launcher_database_integrity_check(db));
 	CHECK(launcher_database_count(db, &count) && count == 0);
@@ -396,7 +396,7 @@ static void test_corruption_recovery(const char *db_path)
 		return;
 	}
 	CHECK(launcher_database_recovered_corruption(db));
-	CHECK(launcher_database_schema_version(db) == 1);
+	CHECK(launcher_database_schema_version(db) == 2);
 	CHECK(launcher_database_integrity_check(db));
 	CHECK(launcher_database_count(db, &count) && count == 0);
 	launcher_database_close(db);
@@ -405,6 +405,187 @@ static void test_corruption_recovery(const char *db_path)
 	backup = with_suffix(db_path, ".corrupt");
 	CHECK(access(backup, F_OK) == 0);
 	free(backup);
+}
+
+/* ---------------- changelog (schema v2) ---------------- */
+
+struct change_capture {
+	struct {
+		uint64_t seq;
+		char *path;
+		int deleted;
+	} items[32];
+	size_t count;
+};
+
+static void capture_change(void *ctx, const launcher_database_change *change)
+{
+	struct change_capture *capture = ctx;
+
+	if (capture->count < 32) {
+		capture->items[capture->count].seq = change->seq;
+		capture->items[capture->count].path =
+			launcher_strdup(change->path != NULL ? change->path : "");
+		capture->items[capture->count].deleted = change->deleted;
+	}
+	capture->count++;
+}
+
+static void change_capture_free(struct change_capture *capture)
+{
+	size_t i;
+
+	for (i = 0; i < capture->count && i < 32; i++) {
+		free(capture->items[i].path);
+	}
+	memset(capture, 0, sizeof(*capture));
+}
+
+static bool raw_create_v1(const char *path)
+{
+	sqlite3 *raw = NULL;
+	bool ok;
+
+	if (sqlite3_open(path, &raw) != SQLITE_OK) {
+		sqlite3_close(raw);
+		return false;
+	}
+	ok = sqlite3_exec(
+		     raw,
+		     "CREATE TABLE files ("
+		     " id INTEGER PRIMARY KEY,"
+		     " path TEXT NOT NULL UNIQUE,"
+		     " basename TEXT NOT NULL,"
+		     " parent_path TEXT NOT NULL,"
+		     " extension TEXT,"
+		     " kind INTEGER NOT NULL,"
+		     " size_bytes INTEGER,"
+		     " mtime_ns INTEGER,"
+		     " device_id INTEGER,"
+		     " inode_number INTEGER,"
+		     " indexed_at INTEGER NOT NULL);"
+		     "INSERT INTO files(path,basename,parent_path,extension,"
+		     "kind,size_bytes,mtime_ns,device_id,inode_number,"
+		     "indexed_at) VALUES('/old/a.txt','a.txt','/old','txt',0,"
+		     "3,10,1,11,100);"
+		     "PRAGMA user_version=1;",
+		     NULL, NULL, NULL) == SQLITE_OK;
+	sqlite3_close(raw);
+	return ok;
+}
+
+static void test_changelog_and_migration(const char *root)
+{
+	char *db_path = join2(root, "changes.sqlite");
+	char *v1_path = join2(root, "v1.sqlite");
+	launcher_database *db;
+	uint64_t rev = 99;
+	struct change_capture changes;
+	const char *delete_path[] = {"/home/u/notes.txt"};
+	size_t count = 0;
+
+	CHECK(db_path != NULL && v1_path != NULL);
+	db = launcher_database_open(db_path);
+	CHECK(db != NULL);
+	if (db == NULL) {
+		free(db_path);
+		free(v1_path);
+		return;
+	}
+	CHECK(launcher_database_current_revision(db, &rev) && rev == 0);
+
+	/* upserts log one entry per row, in order */
+	CHECK(launcher_database_upsert_many(db, base_records, 3));
+	CHECK(launcher_database_current_revision(db, &rev) && rev == 3);
+	memset(&changes, 0, sizeof(changes));
+	CHECK(launcher_database_changes_since(db, 0, capture_change,
+					      &changes));
+	CHECK(changes.count == 3);
+	if (changes.count == 3) {
+		CHECK(changes.items[0].seq == 1 && changes.items[0].deleted == 0);
+		CHECK(strcmp(changes.items[0].path, "/home/u/notes.txt") == 0);
+		CHECK(changes.items[2].seq == 3);
+	}
+	change_capture_free(&changes);
+
+	/* delete logs a tombstone */
+	CHECK(launcher_database_delete_many(db, delete_path, 1));
+	memset(&changes, 0, sizeof(changes));
+	CHECK(launcher_database_changes_since(db, 3, capture_change,
+					      &changes));
+	CHECK(changes.count == 1 && changes.items[0].deleted == 1 &&
+	      strcmp(changes.items[0].path, "/home/u/notes.txt") == 0);
+	change_capture_free(&changes);
+
+	/* subtree delete logs every descendant */
+	CHECK(launcher_database_upsert_many(db, base_records, 1));
+	{
+		static const launcher_file_record nested[] = {
+			{.path = "/home/u/projects/a.txt",
+			 .basename = "a.txt", .parent_path = "/home/u/projects",
+			 .extension = "txt", .kind = LAUNCHER_ENTRY_FILE,
+			 .size_bytes = 1, .mtime_ns = 1, .device_id = 7,
+			 .inode_number = 201, .indexed_at_ns = 7},
+			{.path = "/home/u/projects/b.txt",
+			 .basename = "b.txt", .parent_path = "/home/u/projects",
+			 .extension = "txt", .kind = LAUNCHER_ENTRY_FILE,
+			 .size_bytes = 1, .mtime_ns = 1, .device_id = 7,
+			 .inode_number = 202, .indexed_at_ns = 7},
+		};
+
+		CHECK(launcher_database_upsert_many(db, nested, 2));
+		CHECK(launcher_database_current_revision(db, &rev));
+		CHECK(launcher_database_delete_subtree(db, "/home/u/projects"));
+		memset(&changes, 0, sizeof(changes));
+		CHECK(launcher_database_changes_since(db, rev, capture_change,
+						      &changes));
+		CHECK(changes.count == 3); /* projects + a + b */
+		change_capture_free(&changes);
+	}
+
+	/* prune drops consumed entries; revision itself is kept */
+	CHECK(launcher_database_current_revision(db, &rev));
+	CHECK(launcher_database_prune_changes(db, rev));
+	memset(&changes, 0, sizeof(changes));
+	CHECK(launcher_database_changes_since(db, 0, capture_change,
+					      &changes));
+	CHECK(changes.count == 0);
+	change_capture_free(&changes);
+
+	/* clear logs exactly one reset marker */
+	CHECK(launcher_database_clear(db));
+	memset(&changes, 0, sizeof(changes));
+	CHECK(launcher_database_changes_since(db, rev, capture_change,
+					      &changes));
+	CHECK(changes.count == 1 && changes.items[0].deleted == 2);
+	change_capture_free(&changes);
+
+	launcher_database_close(db);
+
+	/* v1 databases migrate in place with rows intact */
+	CHECK(raw_create_v1(v1_path));
+	db = launcher_database_open(v1_path);
+	CHECK(db != NULL);
+	if (db != NULL) {
+		struct captured cap;
+
+		CHECK(launcher_database_schema_version(db) == 2);
+		CHECK(!launcher_database_recovered_corruption(db));
+		CHECK(launcher_database_count(db, &count) && count == 1);
+		CHECK(get_one(db, "/old/a.txt", &cap));
+		CHECK(cap.path != NULL &&
+		      strcmp(cap.path, "/old/a.txt") == 0);
+		capture_free(&cap);
+		CHECK(raw_schema_has(v1_path, "changes"));
+		CHECK(raw_schema_has(v1_path, "meta"));
+		CHECK(launcher_database_current_revision(db, &rev) && rev == 0);
+		launcher_database_close(db);
+	}
+
+	remove_db_files(db_path);
+	remove_db_files(v1_path);
+	free(db_path);
+	free(v1_path);
 }
 
 static void test_future_version_refused(const char *db_path)
@@ -448,6 +629,7 @@ int main(void)
 	test_upsert_entries(db_entries);
 	test_corruption_recovery(db_corrupt);
 	test_future_version_refused(db_future);
+	test_changelog_and_migration(root);
 
 	remove_db_files(db_main);
 	remove_db_files(db_entries);

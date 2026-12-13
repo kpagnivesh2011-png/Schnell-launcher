@@ -23,8 +23,30 @@
 #include "launcher/logging.h"
 #include "launcher/memory.h"
 
-#define SERVER_POLL_MS 20
+/* Stop-check cadence only. Result/catalogue wakeups arrive on
+ * eventfds registered in the same poll(), so this timeout never
+ * quantizes delivery (it was 20 ms and dominated keystroke
+ * latency at small catalogue sizes). */
+#define SERVER_POLL_MS 200
 #define SERVER_RECV_CHUNK 8192
+
+/* Drain an eventfd until EAGAIN (level-triggered: leaving bytes
+ * queued would spin the poll loop). */
+static void drain_notify_fd(int fd)
+{
+	uint64_t word;
+
+	if (fd < 0) {
+		return;
+	}
+	for (;;) {
+		ssize_t got = read(fd, &word, sizeof(word));
+
+		if (got != (ssize_t)sizeof(word)) {
+			break;
+		}
+	}
+}
 
 static bool set_nonblocking(int fd)
 {
@@ -264,7 +286,7 @@ static bool handle_frame(launcher_daemon_service *service, int fd,
 }
 
 /* Serve one connected client until EOF, error, or stop. */
-static void serve_client(launcher_daemon_service *service, int fd,
+static void serve_client_inner(launcher_daemon_service *service, int fd,
 			 _Atomic bool *stop_requested)
 {
 	launcher_ipc_receiver *receiver;
@@ -274,9 +296,18 @@ static void serve_client(launcher_daemon_service *service, int fd,
 	if (receiver == NULL) {
 		return;
 	}
+	int results_notify =
+		launcher_daemon_service_results_notification_fd(service);
+	int catalogue_notify =
+		launcher_daemon_service_catalogue_notification_fd(service);
+
 	LAUNCHER_LOG_INFO("daemon: client connected");
 	while (!atomic_load(stop_requested)) {
-		struct pollfd pfd;
+		struct pollfd pfd[3];
+		nfds_t nfds = 0;
+		int client_index = -1;
+		int results_index = -1;
+		int catalogue_index = -1;
 		int rc;
 
 		/* Push any ready RESULTS (also refreshes the index
@@ -307,10 +338,26 @@ static void serve_client(launcher_daemon_service *service, int fd,
 			}
 		}
 
-		pfd.fd = fd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		rc = poll(&pfd, 1, SERVER_POLL_MS);
+		client_index = (int)nfds;
+		pfd[nfds].fd = fd;
+		pfd[nfds].events = POLLIN;
+		pfd[nfds].revents = 0;
+		nfds++;
+		if (results_notify >= 0) {
+			results_index = (int)nfds;
+			pfd[nfds].fd = results_notify;
+			pfd[nfds].events = POLLIN;
+			pfd[nfds].revents = 0;
+			nfds++;
+		}
+		if (catalogue_notify >= 0) {
+			catalogue_index = (int)nfds;
+			pfd[nfds].fd = catalogue_notify;
+			pfd[nfds].events = POLLIN;
+			pfd[nfds].revents = 0;
+			nfds++;
+		}
+		rc = poll(pfd, nfds, SERVER_POLL_MS);
 		if (rc < 0) {
 			if (errno == EINTR) {
 				continue;
@@ -320,11 +367,38 @@ static void serve_client(launcher_daemon_service *service, int fd,
 		if (rc == 0) {
 			continue;
 		}
-		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
-		    (pfd.revents & POLLIN) == 0) {
+		/* Wakeups first: drain, then the loop top collects
+		 * results / applies catalogue deltas before the next
+		 * poll. A client event arriving in the same poll
+		 * round stays level-triggered readable. */
+		if ((results_index >= 0 &&
+		     (pfd[results_index].revents &
+		      (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) ||
+		    (catalogue_index >= 0 &&
+		     (pfd[catalogue_index].revents &
+		      (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0)) {
+			if (results_index >= 0 &&
+			    (pfd[results_index].revents &
+			     (POLLERR | POLLNVAL)) != 0) {
+				results_notify = -1; /* fall back to timeout */
+			} else {
+				drain_notify_fd(results_notify);
+			}
+			if (catalogue_index >= 0 &&
+			    (pfd[catalogue_index].revents &
+			     (POLLERR | POLLNVAL)) != 0) {
+				catalogue_notify = -1;
+			} else {
+				drain_notify_fd(catalogue_notify);
+			}
+			continue;
+		}
+		if ((pfd[client_index].revents &
+		     (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+		    (pfd[client_index].revents & POLLIN) == 0) {
 			break;
 		}
-		if ((pfd.revents & POLLIN) == 0) {
+		if ((pfd[client_index].revents & POLLIN) == 0) {
 			continue;
 		}
 		{
@@ -399,16 +473,31 @@ static void serve_client(launcher_daemon_service *service, int fd,
 	LAUNCHER_LOG_INFO("daemon: client disconnected");
 }
 
-bool launcher_ipc_server_serve(launcher_daemon_service *service,
-			       const char *socket_path,
-			       _Atomic bool *stop_requested)
+/* Session wrapper: reset per-client service state before and
+ * after each connection so a reconnecting client can never be
+ * sent the previous session's RESULTS (its generations/cache
+ * are cleared before HELLO is even read). */
+static void serve_client(launcher_daemon_service *service, int fd,
+			 _Atomic bool *stop_requested)
+{
+	launcher_daemon_service_begin_session(service);
+	serve_client_inner(service, fd, stop_requested);
+	launcher_daemon_service_end_session(service);
+}
+
+/* Bind + listen (no serving yet). Splitting this from the serve
+ * loop lets launcherd bind its socket BEFORE the (potentially
+ * slow) service/catalogue initialisation: clients can connect
+ * into the listen backlog immediately and their HELLO is
+ * answered as soon as the service is ready, instead of the GUI
+ * discovering the socket only after a fixed retry tick. */
+bool launcher_ipc_server_listen(const char *socket_path, int *out_listener)
 {
 	struct sockaddr_un address;
 	int listener;
 	mode_t saved_umask;
 
-	if (service == NULL || socket_path == NULL ||
-	    stop_requested == NULL) {
+	if (socket_path == NULL || out_listener == NULL) {
 		return false;
 	}
 	if (strlen(socket_path) >= sizeof(address.sun_path)) {
@@ -456,6 +545,28 @@ bool launcher_ipc_server_serve(launcher_daemon_service *service,
 		unlink(socket_path);
 		return false;
 	}
+	*out_listener = listener;
+	return true;
+}
+
+void launcher_ipc_server_close_listener(int listener, const char *socket_path)
+{
+	if (listener >= 0) {
+		close(listener);
+	}
+	if (socket_path != NULL) {
+		unlink(socket_path);
+	}
+}
+
+bool launcher_ipc_server_serve_on_listener(
+	launcher_daemon_service *service, int listener,
+	const char *socket_path, _Atomic bool *stop_requested)
+{
+	if (service == NULL || listener < 0 || socket_path == NULL ||
+	    stop_requested == NULL) {
+		return false;
+	}
 	LAUNCHER_LOG_INFO("daemon: listening on %s", socket_path);
 
 	while (!atomic_load(stop_requested)) {
@@ -500,4 +611,22 @@ bool launcher_ipc_server_serve(launcher_daemon_service *service,
 	close(listener);
 	unlink(socket_path);
 	return true;
+}
+
+bool launcher_ipc_server_serve(launcher_daemon_service *service,
+			       const char *socket_path,
+			       _Atomic bool *stop_requested)
+{
+	int listener = -1;
+
+	if (service == NULL || socket_path == NULL ||
+	    stop_requested == NULL) {
+		return false;
+	}
+	if (!launcher_ipc_server_listen(socket_path, &listener)) {
+		return false;
+	}
+	return launcher_ipc_server_serve_on_listener(service, listener,
+						     socket_path,
+						     stop_requested);
 }

@@ -26,6 +26,8 @@ struct launcher_index_system {
 	bool refresh_on_start;
 	launcher_scan_progress_callback user_progress;
 	void *user_context;
+	launcher_index_system_change_callback change_callback;
+	void *change_context;
 
 	launcher_database *db;
 	launcher_watcher *watcher;
@@ -165,6 +167,7 @@ static void capture_entry(void *ctx, const launcher_file_record *record)
 	entry.mtime_ns = record->mtime_ns;
 	entry.device_id = record->device_id;
 	entry.inode_number = record->inode_number;
+	entry.id = record->id;
 	if (!launcher_array_push(&capture->entries, &entry)) {
 		free(path_copy);
 		capture->failed = true;
@@ -201,6 +204,7 @@ static bool load_entries_from_db(launcher_database *db,
 static void bump_generation(launcher_index_system *system)
 {
 	size_t count = 0;
+	uint64_t generation = 0;
 
 	if (launcher_database_count(system->db, &count)) {
 		pthread_mutex_lock(&system->mutex);
@@ -209,7 +213,11 @@ static void bump_generation(launcher_index_system *system)
 	}
 	pthread_mutex_lock(&system->mutex);
 	system->snapshot_generation++;
+	generation = system->snapshot_generation;
 	pthread_mutex_unlock(&system->mutex);
+	if (system->change_callback != NULL) {
+		system->change_callback(system->change_context, generation);
+	}
 }
 
 struct path_capture {
@@ -228,9 +236,11 @@ static void capture_path(void *ctx, const launcher_file_record *record)
 	}
 }
 
-/* Delete DB rows whose paths are absent from a completed scan. */
+/* Delete DB rows whose paths are absent from a completed scan.
+ * *out_deleted (may be NULL) receives the stale row count. */
 static bool delete_stale(launcher_index_system *system,
-			 const launcher_array *scanned)
+			 const launcher_array *scanned,
+			 size_t *out_deleted)
 {
 	struct path_capture db_paths;
 	char **stale = NULL;
@@ -285,6 +295,9 @@ static bool delete_stale(launcher_index_system *system,
 		ok = launcher_database_delete_many(
 			system->db, (const char *const *)stale, stale_count);
 	}
+	if (out_deleted != NULL) {
+		*out_deleted = ok ? stale_count : 0;
+	}
 out:
 	free(stale);
 	if (db_paths.paths.elem_size != 0) {
@@ -295,6 +308,139 @@ out:
 		}
 		launcher_array_deinit(&db_paths.paths);
 	}
+	return ok;
+}
+
+/* Lite DB row for the reconcile merge (path-sorted both sides). */
+typedef struct {
+	char *path; /* owned */
+	launcher_entry_kind kind;
+	int64_t size_bytes;
+	int64_t mtime_ns;
+	uint64_t device_id;
+	uint64_t inode_number;
+} db_row_lite;
+
+struct db_row_capture {
+	launcher_array rows; /* of db_row_lite */
+	bool failed;
+};
+
+static void capture_db_row(void *ctx, const launcher_file_record *record)
+{
+	struct db_row_capture *capture = ctx;
+	db_row_lite row;
+
+	if (capture->failed || record->path == NULL) {
+		capture->failed = true;
+		return;
+	}
+	row.path = launcher_strdup(record->path);
+	row.kind = record->kind;
+	row.size_bytes = record->size_bytes;
+	row.mtime_ns = record->mtime_ns;
+	row.device_id = record->device_id;
+	row.inode_number = record->inode_number;
+	if (row.path == NULL ||
+	    !launcher_array_push(&capture->rows, &row)) {
+		free(row.path);
+		capture->failed = true;
+	}
+}
+
+static void db_rows_free(launcher_array *rows)
+{
+	size_t i;
+
+	if (rows->elem_size == 0) {
+		return;
+	}
+	for (i = 0; i < rows->len; i++) {
+		free(((db_row_lite *)rows->data)[i].path);
+	}
+	launcher_array_deinit(rows);
+}
+
+/*
+ * Upsert only scanned entries that are new or whose metadata
+ * changed vs the DB (warm-start reconciliation: an unchanged
+ * 100k tree costs a scan + merge, not a 100k-row rewrite).
+ * Both lists are path-sorted. Stale-row deletion stays with
+ * delete_stale(). *out_changed receives the upsert count.
+ */
+static bool upsert_changed_entries(launcher_index_system *system,
+				   const launcher_array *scanned,
+				   size_t *out_changed)
+{
+	struct db_row_capture capture;
+	launcher_array changed = {0};
+	size_t db_index = 0;
+	size_t scan_index = 0;
+	bool ok = true;
+
+	if (out_changed != NULL) {
+		*out_changed = 0;
+	}
+	memset(&capture, 0, sizeof(capture));
+	if (!launcher_array_init(&capture.rows, sizeof(db_row_lite)) ||
+	    !launcher_database_list(system->db, capture_db_row, &capture) ||
+	    capture.failed ||
+	    !launcher_array_init(&changed, sizeof(launcher_index_entry))) {
+		ok = false;
+		goto out;
+	}
+	while (ok &&
+	       (db_index < capture.rows.len || scan_index < scanned->len)) {
+		const db_row_lite *db_row =
+			db_index < capture.rows.len
+				? &((db_row_lite *)capture.rows.data)[db_index]
+				: NULL;
+		const launcher_index_entry *entry =
+			scan_index < scanned->len
+				? &((launcher_index_entry *)scanned->data)[scan_index]
+				: NULL;
+		int cmp = 0;
+
+		if (db_row != NULL && entry != NULL) {
+			cmp = strcmp(db_row->path, entry->path);
+		} else if (db_row != NULL) {
+			cmp = -1; /* DB-only row: stale, handled later */
+		} else {
+			cmp = 1; /* scan-only entry: new */
+		}
+		if (cmp < 0) {
+			db_index++;
+		} else if (cmp > 0) {
+			ok = launcher_array_push(&changed, entry);
+			scan_index++;
+		} else {
+			bool differs =
+				db_row->kind != entry->kind ||
+				db_row->size_bytes != entry->size_bytes ||
+				db_row->mtime_ns != entry->mtime_ns ||
+				db_row->device_id != entry->device_id ||
+				db_row->inode_number != entry->inode_number;
+
+			if (differs) {
+				ok = launcher_array_push(&changed, entry);
+			}
+			db_index++;
+			scan_index++;
+		}
+	}
+	if (ok && changed.len > 0) {
+		ok = launcher_database_upsert_entries(system->db, &changed,
+						      wall_now_ns());
+	}
+	if (ok && out_changed != NULL) {
+		*out_changed = changed.len;
+	}
+out:
+	if (changed.elem_size != 0) {
+		launcher_array_deinit(&changed); /* shallow: paths owned
+						    by the scan results */
+	}
+	db_rows_free(&capture.rows);
 	return ok;
 }
 
@@ -337,13 +483,27 @@ static void *worker_main(void *arg)
 		pthread_mutex_unlock(&system->mutex);
 		atomic_store(&system->scan_in_progress, false);
 
-		if (scan_ok) {
-			if (launcher_database_upsert_entries(
-				    system->db, &scanned, wall_now_ns()) &&
-			    scan_stats.roots_failed == 0) {
-				delete_stale(system, &scanned);
+		if (scan_ok && !atomic_load(&system->stop_requested)) {
+			/* Warm reconciliation: upsert only new/changed
+			 * rows (an unchanged tree rewrites nothing and
+			 * does not bump the generation, so consumers
+			 * see no spurious catalogue refresh). A
+			 * cancelled scan (stop during traversal)
+			 * reaches here with scan_ok == false and
+			 * commits nothing. */
+			size_t changed = 0;
+			size_t deleted = 0;
+			bool applied = upsert_changed_entries(system,
+							      &scanned,
+							      &changed);
+
+			if (applied && scan_stats.roots_failed == 0) {
+				applied = delete_stale(system, &scanned,
+						       &deleted);
 			}
-			bump_generation(system);
+			if (applied && (changed > 0 || deleted > 0)) {
+				bump_generation(system);
+			}
 			/* events queued during the scan */
 			{
 				int drained = 0;
@@ -427,6 +587,11 @@ launcher_index_system *launcher_index_system_create(
 	system->user_context = config->scan.progress_context;
 	system->scan_config.progress = progress_trampoline;
 	system->scan_config.progress_context = system;
+	/* The coordinator's scans are cancellable via its stop flag
+	 * (prompt shutdown during a large initial scan). */
+	system->scan_config.cancel_requested = &system->stop_requested;
+	system->change_callback = config->change_callback;
+	system->change_context = config->change_context;
 
 	{
 		char **roots = dup_string_array(config->scan.roots,
@@ -634,6 +799,115 @@ static uint64_t database_bytes(const char *db_path)
 		free(candidate);
 	}
 	return total;
+}
+
+uint64_t launcher_index_system_snapshot_generation(
+	launcher_index_system *system)
+{
+	uint64_t generation = 0;
+
+	if (system == NULL) {
+		return 0;
+	}
+	pthread_mutex_lock(&system->mutex);
+	generation = system->snapshot_generation;
+	pthread_mutex_unlock(&system->mutex);
+	return generation;
+}
+
+size_t launcher_index_system_indexed_entries(launcher_index_system *system)
+{
+	size_t entries = 0;
+
+	if (system == NULL) {
+		return 0;
+	}
+	pthread_mutex_lock(&system->mutex);
+	entries = system->indexed_entries;
+	pthread_mutex_unlock(&system->mutex);
+	return entries;
+}
+
+bool launcher_index_system_current_revision(launcher_index_system *system,
+					    uint64_t *out_revision)
+{
+	if (system == NULL || !system->initialized || system->db == NULL) {
+		return false;
+	}
+	return launcher_database_current_revision(system->db, out_revision);
+}
+
+bool launcher_index_system_changes_since(
+	launcher_index_system *system, uint64_t since_seq,
+	launcher_database_change_callback callback, void *context)
+{
+	if (system == NULL || !system->initialized || system->db == NULL) {
+		return false;
+	}
+	return launcher_database_changes_since(system->db, since_seq,
+					       callback, context);
+}
+
+bool launcher_index_system_prune_changes(launcher_index_system *system,
+					 uint64_t upto_seq)
+{
+	if (system == NULL || !system->initialized || system->db == NULL) {
+		return false;
+	}
+	return launcher_database_prune_changes(system->db, upto_seq);
+}
+
+struct lookup_capture {
+	launcher_index_system_entry_info info;
+	bool found;
+	bool failed;
+};
+
+static void capture_lookup(void *ctx, const launcher_file_record *record)
+{
+	struct lookup_capture *capture = ctx;
+
+	capture->info.path =
+		launcher_strdup(record->path != NULL ? record->path : "");
+	capture->info.basename = launcher_strdup(
+		record->basename != NULL ? record->basename : "");
+	capture->info.id = record->id;
+	capture->info.kind = record->kind;
+	capture->found = capture->info.path != NULL &&
+			 capture->info.basename != NULL;
+	capture->failed = !capture->found;
+}
+
+bool launcher_index_system_lookup(launcher_index_system *system,
+				  const char *path,
+				  launcher_index_system_entry_info *out_info)
+{
+	struct lookup_capture capture;
+
+	if (system == NULL || !system->initialized || system->db == NULL ||
+	    path == NULL || out_info == NULL) {
+		return false;
+	}
+	memset(&capture, 0, sizeof(capture));
+	launcher_database_get(system->db, path, capture_lookup, &capture);
+	if (!capture.found) {
+		free(capture.info.path);
+		free(capture.info.basename);
+		return false;
+	}
+	*out_info = capture.info;
+	return true;
+}
+
+void launcher_index_system_entry_info_clear(
+	launcher_index_system_entry_info *info)
+{
+	if (info == NULL) {
+		return;
+	}
+	free(info->path);
+	free(info->basename);
+	memset(info, 0, sizeof(*info));
 }
 
 bool launcher_index_system_get_status(launcher_index_system *system,

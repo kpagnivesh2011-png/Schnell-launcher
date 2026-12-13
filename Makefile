@@ -153,9 +153,9 @@ $(PROTO_DIR)/xdg-shell-protocol.o: $(PROTO_DIR)/xdg-shell-protocol.c $(PROTO_HDR
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(UI_CFLAGS) -MMD -MP -MF $(@:%.o=%.d) -c $< -o $@
 
-$(UI_BIN): $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) | $(BUILD_DIR)
+$(UI_BIN): $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) -o $@ $(UI_LIBS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -o $@ $(UI_LIBS) $(LDLIBS)
 
 # UI sources need the generated layer-shell header; $< stays the .c file.
 $(BUILD_DIR)/ui/%.o: src/ui/%.c $(PROTO_HDR) | $(BUILD_DIR) $(PROTO_DIR)

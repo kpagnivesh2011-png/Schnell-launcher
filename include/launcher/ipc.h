@@ -187,6 +187,10 @@ typedef struct launcher_ipc_receiver launcher_ipc_receiver;
 
 launcher_ipc_receiver *launcher_ipc_receiver_create(void);
 void launcher_ipc_receiver_destroy(launcher_ipc_receiver *receiver);
+/* Drop all buffered bytes (session reset on reconnect: partial
+ * frames and borrowed bodies from a dead connection must never
+ * be delivered into the new session). Buffers are kept. */
+void launcher_ipc_receiver_reset(launcher_ipc_receiver *receiver);
 /* False on allocation failure or when the buffered payload already
  * exceeds LAUNCHER_IPC_MAX_FRAME (protocol violation). */
 bool launcher_ipc_receiver_feed(launcher_ipc_receiver *receiver,

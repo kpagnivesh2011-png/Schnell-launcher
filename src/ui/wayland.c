@@ -441,11 +441,27 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
 static void pointer_axis(void *data, struct wl_pointer *pointer,
 			 uint32_t time, uint32_t axis, wl_fixed_t value)
 {
-	(void)data;
+	launcher_ui *ui = data;
+	double delta;
+	int steps;
+
 	(void)pointer;
 	(void)time;
-	(void)axis;
-	(void)value;
+	if (axis != 0) { /* WL_POINTER_AXIS_VERTICAL (0); horizontal is 1 */
+		return;
+	}
+	/* libinput/wlroots report 15.0 fixed units per discrete
+	 * wheel click; smooth scrolling sends fractional deltas.
+	 * Accumulate and move in whole steps (clamped, no wrap),
+	 * so a flood of smooth events yields one redraw per step
+	 * batch actually crossed. */
+	delta = wl_fixed_to_double(value);
+	ui->wheel_accum += delta;
+	steps = (int)(ui->wheel_accum / 15.0);
+	if (steps != 0) {
+		ui->wheel_accum -= (double)steps * 15.0;
+		ui_input_move_selection_clamped(ui, steps);
+	}
 }
 
 static void pointer_noop_frame(void *data, struct wl_pointer *pointer)
@@ -612,6 +628,7 @@ bool ui_init(launcher_ui *ui)
 	ui->repeat_rate = 25;
 	ui->repeat_delay = 600;
 	ui->ipc_retry_ms = 0;
+	ui->ipc_retry_delay_ms = 10;
 	launcher_strbuf_init(&ui->query);
 	launcher_strbuf_init(&ui->paste_text);
 
@@ -876,9 +893,24 @@ int ui_run(launcher_ui *ui)
 			int64_t now = ui_now_ms();
 
 			if (now >= ui->ipc_retry_ms) {
-				(void)launcher_ipc_client_try_connect(ui->ipc,
-								      true);
-				ui->ipc_retry_ms = now + 200;
+				/* Bounded exponential backoff from
+				 * 10 ms (a daemon becoming ready at
+				 * 120 ms is then found within ~10-20 ms,
+				 * not up to a fixed 200 ms tick). */
+				int64_t delay = ui->ipc_retry_delay_ms;
+
+				if (delay < 10) {
+					delay = 10;
+				}
+				if (launcher_ipc_client_try_connect(ui->ipc,
+								    true)) {
+					ui->ipc_retry_delay_ms = 10;
+				} else {
+					ui->ipc_retry_ms = now + delay;
+					ui->ipc_retry_delay_ms =
+						delay * 2 > 200 ? 200
+								: delay * 2;
+				}
 			}
 		} else {
 			launcher_ipc_client_process(ui->ipc);

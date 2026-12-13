@@ -9,11 +9,14 @@
 #include "service.h"
 
 #include <errno.h>
+#include <malloc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -40,6 +43,24 @@ typedef struct {
 	char *subtitle; /* display subtitle (owned) */
 	char *text;	/* action payload (owned) */
 } cached_result;
+
+/* File-catalogue mirror entry: mirrors what the engine has (or,
+ * with a pending delta, will have) registered for files.
+ * path is owned; id is the stable database row id. */
+typedef struct {
+	uint64_t id;
+	char *path;
+	launcher_entry_kind kind;
+} mirrored_entry;
+
+/* One prepared catalogue upsert (strings owned until applied). */
+typedef struct {
+	uint64_t id;
+	launcher_result_type type;
+	char *text;     /* owned: full path */
+	char *title;    /* owned: basename */
+	char *subtitle; /* owned: full path */
+} pending_upsert_entry;
 
 struct launcher_daemon_service {
 	launcher_index_system *index_system;
@@ -69,6 +90,37 @@ struct launcher_daemon_service {
 	size_t cache_count;
 	uint64_t cache_generation;
 	bool cache_valid;
+
+	int notify_fd; /* catalogue-delta eventfd; -1 if unavailable */
+
+	/* Background catalogue synchronisation: the sync thread
+	 * turns DB changelog entries into a pending delta off the
+	 * serving thread; the serving thread applies it between
+	 * searches. mirror/last_rev are owned by the sync thread
+	 * (after initial load); pending fields are handed over via
+	 * sync_mutex + pending_delta. */
+	mirrored_entry *mirror;
+	size_t mirror_len;
+	size_t mirror_cap;
+	uint64_t last_rev;     /* DB rev the mirror reflects */
+	uint64_t pending_rev;  /* rev the pending delta lands on */
+	uint64_t applied_rev;  /* rev applied to the engine */
+	bool pending_delta;
+	uint64_t *pending_removals;
+	size_t pending_remove_count;
+	pending_upsert_entry *pending_upserts;
+	size_t pending_upsert_count;
+
+	pthread_mutex_t sync_mutex;
+	pthread_cond_t sync_cond;
+	bool sync_mutex_ready;
+	bool sync_cond_ready;
+	pthread_t sync_thread;
+	bool sync_started;
+	bool sync_stopping;
+	bool sync_wakeup;
+
+	bool session_active;
 };
 
 /* ---------------- small helpers ---------------- */
@@ -361,29 +413,833 @@ static bool encode_cached_results(launcher_daemon_service *service,
 	return true;
 }
 
-/* Reload candidates when the index snapshot generation changed
- * (same pattern as tools/launcher_cli.c reload_candidates). */
-static bool reload_candidates(launcher_daemon_service *service)
+/* ---------------- catalogue synchronisation ----------------
+ * A background thread turns DB changelog entries into a pending
+ * delta (mirror/shadow state below); the serving thread applies
+ * it to the engine between searches. The DB snapshot/changelog
+ * work never runs on the serving thread again. Mirror invariant:
+ * mirror == engine catalogue + pending delta (once stored). */
+
+static void signal_catalogue_notify(launcher_daemon_service *service)
+{
+	if (service->notify_fd >= 0) {
+		uint64_t word = 1;
+		ssize_t ignored = write(service->notify_fd, &word, sizeof(word));
+
+		(void)ignored;
+	}
+}
+
+static void service_index_changed(void *context, uint64_t generation)
+{
+	launcher_daemon_service *service = context;
+
+	(void)generation;
+	pthread_mutex_lock(&service->sync_mutex);
+	service->sync_wakeup = true;
+	pthread_cond_broadcast(&service->sync_cond);
+	pthread_mutex_unlock(&service->sync_mutex);
+}
+
+static void pending_arrays_free(uint64_t *removals,
+				pending_upsert_entry *upserts,
+				size_t upsert_count)
+{
+	size_t i;
+
+	for (i = 0; i < upsert_count; i++) {
+		free(upserts[i].text);
+		free(upserts[i].title);
+		free(upserts[i].subtitle);
+	}
+	free(upserts);
+	free(removals);
+}
+
+/* Free the service's stored pending delta (serving thread after a
+ * successful apply, or destroy after the sync thread joined). */
+static void pending_delta_clear(launcher_daemon_service *service)
+{
+	pending_arrays_free(service->pending_removals,
+			    service->pending_upserts,
+			    service->pending_upsert_count);
+	service->pending_removals = NULL;
+	service->pending_remove_count = 0;
+	service->pending_upserts = NULL;
+	service->pending_upsert_count = 0;
+}
+
+static bool mirror_find_id(const launcher_daemon_service *service,
+			   uint64_t id, size_t *out_index)
+{
+	size_t i;
+
+	for (i = 0; i < service->mirror_len; i++) {
+		if (service->mirror[i].id == id) {
+			*out_index = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool mirror_reserve(launcher_daemon_service *service, size_t extra)
+{
+	size_t needed = service->mirror_len + extra;
+	size_t capacity;
+	mirrored_entry *grown;
+
+	if (needed <= service->mirror_cap) {
+		return true;
+	}
+	capacity = service->mirror_cap != 0 ? service->mirror_cap : 16;
+	while (capacity < needed) {
+		capacity *= 2;
+	}
+	grown = realloc(service->mirror, capacity * sizeof(*grown));
+	if (grown == NULL) {
+		return false;
+	}
+	service->mirror = grown;
+	service->mirror_cap = capacity;
+	return true;
+}
+
+static void mirrored_array_free(mirrored_entry *entries, size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		free(entries[i].path);
+	}
+	free(entries);
+}
+
+static int compare_mirrored_path(const void *a, const void *b)
+{
+	return strcmp(((const mirrored_entry *)a)->path,
+		      ((const mirrored_entry *)b)->path);
+}
+
+static const char *path_basename(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+
+	return slash != NULL ? slash + 1 : path;
+}
+
+static launcher_result_type result_type_for_kind(launcher_entry_kind kind)
+{
+	return kind == LAUNCHER_ENTRY_DIRECTORY
+		       ? LAUNCHER_RESULT_DIRECTORY
+		       : LAUNCHER_RESULT_FILE;
+}
+
+static bool append_u64(uint64_t **arr, size_t *len, size_t *cap, uint64_t v)
+{
+	if (*len == *cap) {
+		size_t capacity = *cap != 0 ? *cap * 2 : 16;
+		uint64_t *grown = realloc(*arr, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			return false;
+		}
+		*arr = grown;
+		*cap = capacity;
+	}
+	(*arr)[(*len)++] = v;
+	return true;
+}
+
+/* Append an upsert; text/title/subtitle are copied (title may be
+ * the basename pointer inside some other owned string). */
+static bool append_pending_upsert(pending_upsert_entry **arr, size_t *len,
+				  size_t *cap, uint64_t id,
+				  launcher_result_type type,
+				  const char *text, const char *title,
+				  const char *subtitle)
+{
+	pending_upsert_entry *entry;
+
+	if (*len == *cap) {
+		size_t capacity = *cap != 0 ? *cap * 2 : 16;
+		pending_upsert_entry *grown =
+			realloc(*arr, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			return false;
+		}
+		*arr = grown;
+		*cap = capacity;
+	}
+	entry = &(*arr)[*len];
+	memset(entry, 0, sizeof(*entry));
+	entry->id = id;
+	entry->type = type;
+	entry->text = launcher_strdup(text);
+	entry->title = launcher_strdup(title);
+	entry->subtitle = launcher_strdup(subtitle);
+	if (entry->text == NULL || entry->title == NULL ||
+	    entry->subtitle == NULL) {
+		free(entry->text);
+		free(entry->title);
+		free(entry->subtitle);
+		memset(entry, 0, sizeof(*entry));
+		return false;
+	}
+	(*len)++;
+	return true;
+}
+
+/* ---------------- delta overlay (small batches) ---------------- */
+
+typedef struct {
+	uint64_t id;
+	bool present;
+	char *path; /* owned, NULL when absent */
+	launcher_entry_kind kind;
+} overlay_entry;
+
+typedef struct {
+	overlay_entry *items;
+	size_t len;
+	size_t cap;
+} delta_overlay;
+
+static overlay_entry *overlay_find(delta_overlay *overlay, uint64_t id)
+{
+	size_t i;
+
+	for (i = 0; i < overlay->len; i++) {
+		if (overlay->items[i].id == id) {
+			return &overlay->items[i];
+		}
+	}
+	return NULL;
+}
+
+/* Takes ownership of `path` (may be NULL) only on success. */
+static bool overlay_put(delta_overlay *overlay, uint64_t id, bool present,
+			char *path, launcher_entry_kind kind)
+{
+	overlay_entry *entry = overlay_find(overlay, id);
+
+	if (entry != NULL) {
+		free(entry->path);
+		entry->path = path;
+		entry->present = present;
+		entry->kind = kind;
+		return true;
+	}
+	if (overlay->len == overlay->cap) {
+		size_t capacity = overlay->cap != 0 ? overlay->cap * 2 : 16;
+		overlay_entry *grown =
+			realloc(overlay->items, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			return false;
+		}
+		overlay->items = grown;
+		overlay->cap = capacity;
+	}
+	entry = &overlay->items[overlay->len++];
+	entry->id = id;
+	entry->present = present;
+	entry->path = path;
+	entry->kind = kind;
+	return true;
+}
+
+static void overlay_free(delta_overlay *overlay)
+{
+	size_t i;
+
+	for (i = 0; i < overlay->len; i++) {
+		free(overlay->items[i].path);
+	}
+	free(overlay->items);
+	memset(overlay, 0, sizeof(*overlay));
+}
+
+static void overlay_reset(delta_overlay *overlay)
+{
+	size_t i;
+
+	for (i = 0; i < overlay->len; i++) {
+		free(overlay->items[i].path);
+		overlay->items[i].path = NULL;
+	}
+	overlay->len = 0;
+}
+
+/* Who owns `path` in the virtual (mirror + overlay) state? */
+static bool virtual_owner(const launcher_daemon_service *service,
+			  delta_overlay *overlay, const char *path,
+			  uint64_t *out_id)
+{
+	size_t i;
+
+	for (i = 0; i < overlay->len; i++) {
+		if (overlay->items[i].present &&
+		    strcmp(overlay->items[i].path, path) == 0) {
+			*out_id = overlay->items[i].id;
+			return true;
+		}
+	}
+	for (i = 0; i < service->mirror_len; i++) {
+		if (strcmp(service->mirror[i].path, path) == 0) {
+			overlay_entry *entry =
+				overlay_find(overlay, service->mirror[i].id);
+
+			if (entry != NULL &&
+			    (!entry->present ||
+			     strcmp(entry->path, path) != 0)) {
+				return false;
+			}
+			*out_id = service->mirror[i].id;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Commit the overlay to the mirror. No allocation after the
+ * caller reserved mirror capacity; path ownership moves. */
+static void overlay_commit(launcher_daemon_service *service,
+			   delta_overlay *overlay)
+{
+	size_t i;
+
+	for (i = 0; i < overlay->len; i++) {
+		overlay_entry *entry = &overlay->items[i];
+		size_t index;
+
+		if (entry->present) {
+			if (mirror_find_id(service, entry->id, &index)) {
+				free(service->mirror[index].path);
+				service->mirror[index].path = entry->path;
+				service->mirror[index].kind = entry->kind;
+			} else {
+				mirrored_entry *slot =
+					&service->mirror[service->mirror_len++];
+
+				slot->id = entry->id;
+				slot->path = entry->path;
+				slot->kind = entry->kind;
+			}
+			entry->path = NULL;
+		} else if (mirror_find_id(service, entry->id, &index)) {
+			free(service->mirror[index].path);
+			service->mirror_len--;
+			if (index != service->mirror_len) {
+				service->mirror[index] =
+					service->mirror[service->mirror_len];
+			}
+		}
+	}
+}
+
+static bool build_pending_from_overlay(
+	const launcher_daemon_service *service, delta_overlay *overlay,
+	uint64_t **out_removals, size_t *out_remove_count,
+	pending_upsert_entry **out_upserts, size_t *out_upsert_count)
+{
+	uint64_t *removals = NULL;
+	size_t remove_count = 0;
+	size_t remove_cap = 0;
+	pending_upsert_entry *upserts = NULL;
+	size_t upsert_count = 0;
+	size_t upsert_cap = 0;
+	size_t i;
+	bool ok = true;
+
+	for (i = 0; i < overlay->len && ok; i++) {
+		overlay_entry *entry = &overlay->items[i];
+
+		if (entry->present) {
+			ok = append_pending_upsert(
+				&upserts, &upsert_count, &upsert_cap, entry->id,
+				result_type_for_kind(entry->kind), entry->path,
+				path_basename(entry->path), entry->path);
+		} else {
+			size_t index;
+
+			if (mirror_find_id(service, entry->id, &index)) {
+				ok = append_u64(&removals, &remove_count,
+						&remove_cap, entry->id);
+			}
+		}
+	}
+	if (!ok) {
+		pending_arrays_free(removals, upserts, upsert_count);
+		return false;
+	}
+	*out_removals = removals;
+	*out_remove_count = remove_count;
+	*out_upserts = upserts;
+	*out_upsert_count = upsert_count;
+	return true;
+}
+
+/* Store a prepared delta (sync thread). Takes ownership of the
+ * arrays (or frees them when there is nothing to apply). */
+static void store_pending_delta(launcher_daemon_service *service,
+				uint64_t *removals, size_t remove_count,
+				pending_upsert_entry *upserts,
+				size_t upsert_count, uint64_t rev)
+{
+	bool has_ops = remove_count > 0 || upsert_count > 0;
+
+	service->last_rev = rev;
+	pthread_mutex_lock(&service->sync_mutex);
+	service->pending_removals = removals;
+	service->pending_remove_count = remove_count;
+	service->pending_upserts = upserts;
+	service->pending_upsert_count = upsert_count;
+	service->pending_rev = rev;
+	service->pending_delta = has_ops;
+	if (!has_ops) {
+		service->applied_rev = rev;
+	}
+	pthread_mutex_unlock(&service->sync_mutex);
+	if (has_ops) {
+		signal_catalogue_notify(service);
+	} else {
+		pending_arrays_free(removals, upserts, upsert_count);
+	}
+}
+
+/* ---------------- changelog collection ---------------- */
+
+typedef struct {
+	uint64_t seq;
+	char *path; /* owned */
+	int deleted;
+} collected_change;
+
+typedef struct {
+	collected_change *items;
+	size_t len;
+	size_t cap;
+	bool failed;
+} change_capture;
+
+static void capture_change(void *context,
+			   const launcher_database_change *change)
+{
+	change_capture *capture = context;
+	collected_change *slot;
+
+	if (capture->failed) {
+		return;
+	}
+	if (capture->len == capture->cap) {
+		size_t capacity = capture->cap != 0 ? capture->cap * 2 : 32;
+		collected_change *grown =
+			realloc(capture->items, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			capture->failed = true;
+			return;
+		}
+		capture->items = grown;
+		capture->cap = capacity;
+	}
+	slot = &capture->items[capture->len];
+	slot->path = launcher_strdup(change->path != NULL ? change->path
+							   : "");
+	if (slot->path == NULL) {
+		capture->failed = true;
+		return;
+	}
+	slot->seq = change->seq;
+	slot->deleted = change->deleted;
+	capture->len++;
+}
+
+static void changes_free(change_capture *capture)
+{
+	size_t i;
+
+	for (i = 0; i < capture->len; i++) {
+		free(capture->items[i].path);
+	}
+	free(capture->items);
+	memset(capture, 0, sizeof(*capture));
+}
+
+static bool prepare_small_delta(launcher_daemon_service *service,
+				change_capture *changes)
+{
+	delta_overlay overlay;
+	uint64_t *removals = NULL;
+	size_t remove_count = 0;
+	pending_upsert_entry *upserts = NULL;
+	size_t upsert_count = 0;
+	size_t max_seq = service->last_rev;
+	size_t present_count = 0;
+	size_t i;
+	bool ok = true;
+
+	memset(&overlay, 0, sizeof(overlay));
+	for (i = 0; i < changes->len && ok; i++) {
+		collected_change *change = &changes->items[i];
+
+		max_seq = change->seq;
+		if (change->deleted == 2) {
+			size_t m;
+
+			overlay_reset(&overlay);
+			for (m = 0; m < service->mirror_len && ok; m++) {
+				ok = overlay_put(&overlay,
+						 service->mirror[m].id, false,
+						 NULL, LAUNCHER_ENTRY_FILE);
+			}
+		} else if (change->deleted == 1) {
+			uint64_t owner = 0;
+
+			if (virtual_owner(service, &overlay, change->path,
+					  &owner)) {
+				ok = overlay_put(&overlay, owner, false, NULL,
+						 LAUNCHER_ENTRY_FILE);
+			}
+		} else {
+			launcher_index_system_entry_info info;
+			char *path_copy;
+			uint64_t other = 0;
+
+			if (!launcher_index_system_lookup(service->index_system,
+							  change->path,
+							  &info)) {
+				/* Row already gone again: treat as a
+				 * delete of whoever owned the path. */
+				if (virtual_owner(service, &overlay,
+						  change->path, &other)) {
+					ok = overlay_put(&overlay, other, false,
+							 NULL, LAUNCHER_ENTRY_FILE);
+				}
+				continue;
+			}
+			if (virtual_owner(service, &overlay, change->path,
+					  &other) &&
+			    other != info.id) {
+				ok = overlay_put(&overlay, other, false, NULL,
+						 LAUNCHER_ENTRY_FILE);
+			}
+			path_copy = launcher_strdup(change->path);
+			if (path_copy == NULL) {
+				ok = false;
+			} else {
+				ok = overlay_put(&overlay, info.id, true,
+						 path_copy, info.kind);
+				if (!ok) {
+					free(path_copy);
+				}
+			}
+			launcher_index_system_entry_info_clear(&info);
+		}
+	}
+	if (!ok) {
+		overlay_free(&overlay);
+		return false;
+	}
+	if (!build_pending_from_overlay(service, &overlay, &removals,
+					&remove_count, &upserts,
+					&upsert_count)) {
+		overlay_free(&overlay);
+		return false;
+	}
+	for (i = 0; i < overlay.len; i++) {
+		if (overlay.items[i].present) {
+			present_count++;
+		}
+	}
+	if (!mirror_reserve(service, present_count)) {
+		pending_arrays_free(removals, upserts, upsert_count);
+		overlay_free(&overlay);
+		return false;
+	}
+	overlay_commit(service, &overlay);
+	overlay_free(&overlay);
+	store_pending_delta(service, removals, remove_count, upserts,
+			    upsert_count, max_seq);
+	return true;
+}
+
+/* Large-batch fallback: merge the mirror against a fresh DB
+ * snapshot (both path-sorted) on this background thread. */
+static bool prepare_snapshot_delta(launcher_daemon_service *service)
+{
+	uint64_t rev_before = 0;
+	launcher_array entries = {0};
+	mirrored_entry *new_mirror = NULL;
+	size_t new_len = 0;
+	size_t new_cap = 0;
+	uint64_t *removals = NULL;
+	size_t remove_count = 0;
+	size_t remove_cap = 0;
+	pending_upsert_entry *upserts = NULL;
+	size_t upsert_count = 0;
+	size_t upsert_cap = 0;
+	size_t i = 0;
+	size_t j = 0;
+	bool ok = true;
+
+	if (!launcher_index_system_current_revision(service->index_system,
+						    &rev_before)) {
+		return false;
+	}
+	if (!launcher_index_system_snapshot(service->index_system,
+					    &entries)) {
+		return false;
+	}
+	if (service->mirror_len > 1) {
+		qsort(service->mirror, service->mirror_len,
+		      sizeof(*service->mirror), compare_mirrored_path);
+	}
+	while (ok && (i < service->mirror_len || j < entries.len)) {
+		mirrored_entry *current =
+			i < service->mirror_len ? &service->mirror[i] : NULL;
+		launcher_index_entry *entry =
+			j < entries.len
+				? &((launcher_index_entry *)entries.data)[j]
+				: NULL;
+		int cmp = 0;
+
+		if (current != NULL && entry != NULL) {
+			cmp = strcmp(current->path, entry->path);
+		} else if (current != NULL) {
+			cmp = -1;
+		} else {
+			cmp = 1;
+		}
+		if (cmp == 0) {
+			mirrored_entry *slot;
+
+			if (new_len == new_cap) {
+				size_t capacity = new_cap != 0 ? new_cap * 2
+							       : 1024;
+				mirrored_entry *grown = realloc(
+					new_mirror, capacity * sizeof(*grown));
+
+				if (grown == NULL) {
+					ok = false;
+					break;
+				}
+				new_mirror = grown;
+				new_cap = capacity;
+			}
+			slot = &new_mirror[new_len];
+			slot->id = entry->id;
+			slot->path = launcher_strdup(entry->path);
+			slot->kind = entry->kind;
+			if (slot->path == NULL) {
+				ok = false;
+				break;
+			}
+			new_len++;
+			if (current->id != entry->id) {
+				ok = append_u64(&removals, &remove_count,
+						&remove_cap, current->id) &&
+				     append_pending_upsert(
+					     &upserts, &upsert_count,
+					     &upsert_cap, entry->id,
+					     result_type_for_kind(entry->kind),
+					     entry->path, entry->basename,
+					     entry->path);
+			} else if (current->kind != entry->kind) {
+				ok = append_pending_upsert(
+					&upserts, &upsert_count, &upsert_cap,
+					entry->id,
+					result_type_for_kind(entry->kind),
+					entry->path, entry->basename,
+					entry->path);
+			}
+			i++;
+			j++;
+		} else if (cmp < 0) {
+			ok = append_u64(&removals, &remove_count, &remove_cap,
+					current->id);
+			i++;
+		} else {
+			mirrored_entry *slot;
+
+			if (new_len == new_cap) {
+				size_t capacity = new_cap != 0 ? new_cap * 2
+							       : 1024;
+				mirrored_entry *grown = realloc(
+					new_mirror, capacity * sizeof(*grown));
+
+				if (grown == NULL) {
+					ok = false;
+					break;
+				}
+				new_mirror = grown;
+				new_cap = capacity;
+			}
+			slot = &new_mirror[new_len];
+			slot->id = entry->id;
+			slot->path = launcher_strdup(entry->path);
+			slot->kind = entry->kind;
+			if (slot->path == NULL) {
+				ok = false;
+				break;
+			}
+			new_len++;
+			ok = append_pending_upsert(
+				&upserts, &upsert_count, &upsert_cap, entry->id,
+				result_type_for_kind(entry->kind), entry->path,
+				entry->basename, entry->path);
+			j++;
+		}
+	}
+	launcher_scan_results_free(&entries);
+	if (!ok) {
+		mirrored_array_free(new_mirror, new_len);
+		pending_arrays_free(removals, upserts, upsert_count);
+		return false;
+	}
+	mirrored_array_free(service->mirror, service->mirror_len);
+	service->mirror = new_mirror;
+	service->mirror_len = new_len;
+	service->mirror_cap = new_cap;
+	store_pending_delta(service, removals, remove_count, upserts,
+			    upsert_count, rev_before);
+	if (upsert_count > 4096) {
+		/* Release transient snapshot/pending arenas back to
+		 * the OS instead of retaining 100k-entry copies. */
+		malloc_trim(0);
+	}
+	return true;
+}
+
+#define CATALOGUE_SNAPSHOT_THRESHOLD 1024
+
+static void prepare_catalogue_delta(launcher_daemon_service *service)
+{
+	uint64_t applied;
+	uint64_t current = 0;
+	change_capture changes;
+
+	memset(&changes, 0, sizeof(changes));
+	pthread_mutex_lock(&service->sync_mutex);
+	applied = service->applied_rev;
+	pthread_mutex_unlock(&service->sync_mutex);
+	if (applied > 0) {
+		(void)launcher_index_system_prune_changes(
+			service->index_system, applied);
+	}
+	if (!launcher_index_system_current_revision(service->index_system,
+						    &current)) {
+		return;
+	}
+	if (current == service->last_rev) {
+		return;
+	}
+	if (current - service->last_rev > CATALOGUE_SNAPSHOT_THRESHOLD) {
+		/* Large delta: skip collecting (and strdup'ing) every
+		 * changelog path just to discard it for the merge. */
+		prepare_snapshot_delta(service);
+		return;
+	}
+	if (!launcher_index_system_changes_since(service->index_system,
+						 service->last_rev,
+						 capture_change, &changes) ||
+	    changes.failed) {
+		changes_free(&changes);
+		return;
+	}
+	if (changes.len == 0) {
+		service->last_rev = current;
+		pthread_mutex_lock(&service->sync_mutex);
+		service->applied_rev = current;
+		pthread_mutex_unlock(&service->sync_mutex);
+		changes_free(&changes);
+		return;
+	}
+	if (changes.len > CATALOGUE_SNAPSHOT_THRESHOLD) {
+		changes_free(&changes);
+		(void)prepare_snapshot_delta(service);
+		return;
+	}
+	(void)prepare_small_delta(service, &changes);
+	changes_free(&changes);
+}
+
+static void *catalogue_thread_main(void *arg)
+{
+	launcher_daemon_service *service = arg;
+
+	pthread_mutex_lock(&service->sync_mutex);
+	for (;;) {
+		if (service->sync_stopping) {
+			break;
+		}
+		if (service->pending_delta) {
+			pthread_cond_wait(&service->sync_cond,
+					  &service->sync_mutex);
+			continue;
+		}
+		if (!service->sync_wakeup) {
+			struct timespec deadline;
+			int rc;
+
+			clock_gettime(CLOCK_REALTIME, &deadline);
+			deadline.tv_nsec += 100000000L; /* 100 ms retry */
+			if (deadline.tv_nsec >= 1000000000L) {
+				deadline.tv_sec++;
+				deadline.tv_nsec -= 1000000000L;
+			}
+			rc = pthread_cond_timedwait(&service->sync_cond,
+						    &service->sync_mutex,
+						    &deadline);
+			if (rc == ETIMEDOUT) {
+				/* fall through: cheap rev check below */
+			} else if (!service->sync_wakeup &&
+				   !service->sync_stopping) {
+				continue;
+			}
+		}
+		if (service->sync_stopping) {
+			break;
+		}
+		service->sync_wakeup = false;
+		pthread_mutex_unlock(&service->sync_mutex);
+		prepare_catalogue_delta(service);
+		pthread_mutex_lock(&service->sync_mutex);
+	}
+	pthread_mutex_unlock(&service->sync_mutex);
+	return NULL;
+}
+
+static void sync_thread_stop(launcher_daemon_service *service)
+{
+	if (!service->sync_started) {
+		return;
+	}
+	pthread_mutex_lock(&service->sync_mutex);
+	service->sync_stopping = true;
+	pthread_cond_broadcast(&service->sync_cond);
+	pthread_mutex_unlock(&service->sync_mutex);
+	pthread_join(service->sync_thread, NULL);
+	service->sync_started = false;
+}
+
+/* Initial catalogue load (service_create only): snapshot the DB
+ * once, register files (stable DB row ids) and applications,
+ * and baseline the mirror + changelog revision. Later updates
+ * flow through the background delta synchronisation above. */
+static bool load_initial_catalogue(launcher_daemon_service *service)
 {
 	launcher_array entries = {0};
 	launcher_candidate *specs = NULL;
-	launcher_index_system_status status;
+	uint64_t rev_before = 0;
+	bool have_rev = launcher_index_system_current_revision(
+		service->index_system, &rev_before);
 	size_t i;
 	bool ok = false;
 
-	if (!launcher_index_system_get_status(service->index_system,
-					      &status)) {
-		return false;
-	}
-	if (service->has_loaded_generation &&
-	    status.snapshot_generation == service->loaded_generation) {
-		return true;
-	}
 	if (!launcher_index_system_snapshot(service->index_system, &entries)) {
-		return false;
-	}
-	if (!launcher_search_clear_candidates(service->engine)) {
-		launcher_scan_results_free(&entries);
 		return false;
 	}
 	if (entries.len > 0) {
@@ -392,34 +1248,66 @@ static bool reload_candidates(launcher_daemon_service *service)
 
 		specs = calloc(entries.len, sizeof(*specs));
 		if (specs == NULL) {
-			launcher_scan_results_free(&entries);
-			return false;
+			goto out;
 		}
 		for (i = 0; i < entries.len; i++) {
-			specs[i].id = (uint64_t)i + 1;
+			specs[i].id = items[i].id;
 			specs[i].text = items[i].path;
 			specs[i].title = items[i].basename;
 			specs[i].subtitle = items[i].path;
-			specs[i].type =
-				items[i].kind == LAUNCHER_ENTRY_DIRECTORY
-					? LAUNCHER_RESULT_DIRECTORY
-					: LAUNCHER_RESULT_FILE;
+			specs[i].type = result_type_for_kind(items[i].kind);
 		}
 		registered = launcher_search_register_collection(
 			service->engine, specs, entries.len);
 		free(specs);
 		specs = NULL;
 		if (!registered) {
-			launcher_scan_results_free(&entries);
-			return false;
+			goto out;
 		}
 	}
 	launcher_applications_register_into_engine(service->apps,
 						  service->engine);
-	launcher_scan_results_free(&entries);
-	service->loaded_generation = status.snapshot_generation;
+	/* Mirror for delta synchronisation (sync thread owns it
+	 * from here on; the thread starts after this load). */
+	if (!mirror_reserve(service, entries.len)) {
+		goto out;
+	}
+	{
+		launcher_index_entry *items = entries.data;
+
+		for (i = 0; i < entries.len; i++) {
+			mirrored_entry *slot =
+				&service->mirror[service->mirror_len];
+
+			slot->id = items[i].id;
+			slot->path = launcher_strdup(items[i].path);
+			slot->kind = items[i].kind;
+			if (slot->path == NULL) {
+				goto out;
+			}
+			service->mirror_len++;
+		}
+	}
+	service->loaded_generation = launcher_index_system_snapshot_generation(
+		service->index_system);
 	service->has_loaded_generation = true;
+	if (have_rev) {
+		service->last_rev = rev_before;
+		service->applied_rev = rev_before;
+		(void)launcher_index_system_prune_changes(
+			service->index_system, rev_before);
+	}
 	ok = true;
+out:
+	free(specs);
+	{
+		size_t loaded = entries.len;
+
+		launcher_scan_results_free(&entries);
+		if (ok && loaded > 4096) {
+			malloc_trim(0); /* drop the snapshot transient */
+		}
+	}
 	return ok;
 }
 
@@ -442,6 +1330,19 @@ launcher_daemon_service *launcher_daemon_service_create(
 	if (service == NULL) {
 		return NULL;
 	}
+	service->notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (pthread_mutex_init(&service->sync_mutex, NULL) != 0) {
+		free(service);
+		return NULL;
+	}
+	service->sync_mutex_ready = true;
+	if (pthread_cond_init(&service->sync_cond, NULL) != 0) {
+		launcher_daemon_service_destroy(service);
+		return NULL;
+	}
+	service->sync_cond_ready = true;
+	service->session_active = true; /* direct-API legacy; the IPC
+					       server resets per client */
 	/* Spawned applications/files are not waited for; reaping them
 	 * here prevents zombies for the daemon's whole lifetime. */
 	signal(SIGCHLD, SIG_IGN);
@@ -503,6 +1404,8 @@ launcher_daemon_service *launcher_daemon_service_create(
 	index_config.scan.roots = (const char **)service->roots;
 	index_config.scan.root_count = service->root_count;
 	index_config.refresh_on_start = true;
+	index_config.change_callback = service_index_changed;
+	index_config.change_context = service;
 
 	service->index_system =
 		launcher_index_system_create(&index_config);
@@ -538,8 +1441,15 @@ launcher_daemon_service *launcher_daemon_service_create(
 		LAUNCHER_LOG_ERROR("daemon: search engine start failed");
 		goto fail;
 	}
-	if (!reload_candidates(service)) {
+	if (!load_initial_catalogue(service)) {
 		LAUNCHER_LOG_ERROR("daemon: initial candidate load failed");
+		goto fail;
+	}
+	service->sync_started =
+		pthread_create(&service->sync_thread, NULL,
+			       catalogue_thread_main, service) == 0;
+	if (!service->sync_started) {
+		LAUNCHER_LOG_ERROR("daemon: catalogue thread start failed");
 		goto fail;
 	}
 	if (!launcher_index_system_start(service->index_system)) {
@@ -562,10 +1472,13 @@ void launcher_daemon_service_destroy(launcher_daemon_service *service)
 	if (service == NULL) {
 		return;
 	}
+	sync_thread_stop(service);
 	launcher_index_system_stop(service->index_system);
 	launcher_search_destroy(service->engine);
 	launcher_applications_destroy(service->apps);
 	launcher_index_system_destroy(service->index_system);
+	pending_delta_clear(service);
+	mirrored_array_free(service->mirror, service->mirror_len);
 	cache_clear(service);
 	free(service->current_query);
 	free(service->results);
@@ -574,7 +1487,61 @@ void launcher_daemon_service_destroy(launcher_daemon_service *service)
 	free_string_list(service->application_dirs,
 			 service->application_dir_count);
 	free(service->helium_desktop_id);
+	if (service->notify_fd >= 0) {
+		close(service->notify_fd);
+	}
+	if (service->sync_cond_ready) {
+		pthread_cond_destroy(&service->sync_cond);
+	}
+	if (service->sync_mutex_ready) {
+		pthread_mutex_destroy(&service->sync_mutex);
+	}
 	free(service);
+}
+
+int launcher_daemon_service_results_notification_fd(
+	const launcher_daemon_service *service)
+{
+	return service != NULL
+		       ? launcher_search_notification_fd(service->engine)
+		       : -1;
+}
+
+int launcher_daemon_service_catalogue_notification_fd(
+	const launcher_daemon_service *service)
+{
+	return service != NULL ? service->notify_fd : -1;
+}
+
+/* ---------------- client sessions ---------------- */
+
+static void session_reset(launcher_daemon_service *service)
+{
+	cache_clear(service);
+	free(service->current_query);
+	service->current_query = NULL;
+	service->has_current_query = false;
+	service->latest_client_generation = 0;
+	service->latest_engine_generation = 0;
+	service->sent_engine_generation = 0;
+}
+
+void launcher_daemon_service_begin_session(launcher_daemon_service *service)
+{
+	if (service == NULL) {
+		return;
+	}
+	session_reset(service);
+	service->session_active = true;
+}
+
+void launcher_daemon_service_end_session(launcher_daemon_service *service)
+{
+	if (service == NULL) {
+		return;
+	}
+	session_reset(service);
+	service->session_active = false;
 }
 
 /* ---------------- query / results ---------------- */
@@ -586,7 +1553,7 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 	uint64_t engine_generation;
 	char *copy;
 
-	if (service == NULL || text == NULL ||
+	if (service == NULL || text == NULL || !service->session_active ||
 	    strlen(text) > LAUNCHER_IPC_MAX_QUERY) {
 		return false;
 	}
@@ -607,6 +1574,76 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 	return true;
 }
 
+/* Apply a prepared catalogue delta between searches. The
+ * expensive preparation already happened on the sync thread;
+ * this only hands small borrowed-string specs to the engine
+ * (which copies them) and re-runs the current query. Returns
+ * false while the engine is scanning (retry on next wakeup:
+ * the engine's publish eventfd wakes the serve loop). */
+static bool apply_pending_delta(launcher_daemon_service *service)
+{
+	uint64_t *removals;
+	size_t remove_count;
+	pending_upsert_entry *upserts;
+	size_t upsert_count;
+	uint64_t rev;
+	launcher_candidate *specs = NULL;
+	bool ok;
+	size_t i;
+
+	pthread_mutex_lock(&service->sync_mutex);
+	if (!service->pending_delta) {
+		pthread_mutex_unlock(&service->sync_mutex);
+		return true;
+	}
+	removals = service->pending_removals;
+	remove_count = service->pending_remove_count;
+	upserts = service->pending_upserts;
+	upsert_count = service->pending_upsert_count;
+	rev = service->pending_rev;
+	pthread_mutex_unlock(&service->sync_mutex);
+
+	if (upsert_count > 0) {
+		specs = calloc(upsert_count, sizeof(*specs));
+		if (specs == NULL) {
+			return false;
+		}
+		for (i = 0; i < upsert_count; i++) {
+			specs[i].id = upserts[i].id;
+			specs[i].text = upserts[i].text;
+			specs[i].title = upserts[i].title;
+			specs[i].subtitle = upserts[i].subtitle;
+			specs[i].type = upserts[i].type;
+		}
+	}
+	ok = launcher_search_apply_catalogue_delta(service->engine, removals,
+						   remove_count, specs,
+						   upsert_count);
+	free(specs);
+	if (!ok) {
+		return false; /* engine busy: pending delta retained */
+	}
+	pending_delta_clear(service);
+	if (upsert_count > 4096) {
+		malloc_trim(0);
+	}
+	pthread_mutex_lock(&service->sync_mutex);
+	service->pending_delta = false;
+	service->applied_rev = rev;
+	pthread_cond_broadcast(&service->sync_cond);
+	pthread_mutex_unlock(&service->sync_mutex);
+	if (service->has_current_query) {
+		uint64_t fresh = launcher_search_submit(service->engine,
+							service->current_query);
+
+		if (fresh != 0) {
+			service->latest_engine_generation = fresh;
+			service->sent_engine_generation = 0;
+		}
+	}
+	return true;
+}
+
 int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 					 launcher_ipc_writer *out_body,
 					 uint64_t *out_client_generation)
@@ -618,27 +1655,12 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 	    out_client_generation == NULL) {
 		return -1;
 	}
-	/* Index refresh pickup (retried while the engine is busy;
-	 * reload failures simply defer to the next poll cycle). */
-	{
-		launcher_index_system_status status;
-
-		if (launcher_index_system_get_status(service->index_system,
-						     &status) &&
-		    (!service->has_loaded_generation ||
-		     status.snapshot_generation >
-			     service->loaded_generation)) {
-			if (reload_candidates(service) &&
-			    service->has_current_query) {
-				uint64_t fresh = launcher_search_submit(
-					service->engine, service->current_query);
-
-				if (fresh != 0) {
-					service->latest_engine_generation = fresh;
-					service->sent_engine_generation = 0;
-				}
-			}
-		}
+	/* Catalogue delta first (cheap when none is pending: one
+	 * flag check). No index-status measurement of any kind on
+	 * this path — expired status work is STATUS-only. */
+	(void)apply_pending_delta(service);
+	if (!service->session_active || !service->has_current_query) {
+		return 0; /* nothing deliverable to this session */
 	}
 	if (!launcher_search_try_results(service->engine, service->results,
 					 SERVICE_MAX_RESULTS,

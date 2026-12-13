@@ -651,6 +651,144 @@ static void fixture_free(phase *ph)
 	memset(&ph->fx, 0, sizeof(ph->fx));
 }
 
+/* Raw-socket reconnect regression: a fresh connection's first
+ * frame must be HELLO_ACK (never the previous session's RESULTS),
+ * and a subsequent QUERY on generation 1 must answer normally. */
+static bool body_contains(const unsigned char *body, size_t len,
+			  const char *needle)
+{
+	size_t needle_len = strlen(needle);
+	size_t i;
+
+	if (needle_len == 0 || len < needle_len) {
+		return false;
+	}
+	for (i = 0; i + needle_len <= len; i++) {
+		if (memcmp(body + i, needle, needle_len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool raw_read_frame(int fd, launcher_ipc_receiver *receiver,
+			   uint8_t *out_type, uint64_t *out_generation,
+			   unsigned char **out_body, size_t *out_len,
+			   int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+	unsigned char chunk[8192];
+
+	for (;;) {
+		uint8_t type = 0;
+		uint64_t generation = 0;
+		const unsigned char *body = NULL;
+		size_t body_len = 0;
+		int next = launcher_ipc_receiver_next(receiver, &type,
+						      &generation, &body,
+						      &body_len);
+		struct pollfd pfd;
+		ssize_t got;
+		int rc;
+
+		if (next < 0) {
+			return false;
+		}
+		if (next == 1) {
+			*out_type = type;
+			*out_generation = generation;
+			*out_len = body_len;
+			*out_body = NULL;
+			if (body_len > 0) {
+				*out_body = malloc(body_len);
+				if (*out_body == NULL) {
+					return false;
+				}
+				memcpy(*out_body, body, body_len);
+			}
+			return true;
+		}
+		if (now_ms() >= deadline) {
+			return false;
+		}
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 100);
+		if (rc <= 0) {
+			continue;
+		}
+		got = recv(fd, chunk, sizeof(chunk), 0);
+		if (got <= 0) {
+			return false;
+		}
+		if (!launcher_ipc_receiver_feed(receiver, chunk, (size_t)got)) {
+			return false;
+		}
+	}
+}
+
+static void test_raw_reconnect(const char *socket_path)
+{
+	struct sockaddr_un address;
+	int fd;
+	launcher_ipc_writer writer;
+	launcher_ipc_writer body;
+	launcher_ipc_receiver *receiver;
+	unsigned char *frame_body = NULL;
+	size_t frame_len = 0;
+	uint8_t type = 0;
+	uint64_t generation = 0;
+
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(fd >= 0);
+	if (fd < 0) {
+		return;
+	}
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
+	CHECK(connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0);
+
+	receiver = launcher_ipc_receiver_create();
+	CHECK(receiver != NULL);
+
+	/* HELLO -> first frame back must be HELLO_ACK. */
+	launcher_ipc_writer_init(&body);
+	CHECK(launcher_ipc_writer_put_u32be(&body,
+					    LAUNCHER_IPC_DEFAULT_MAX_RESULTS));
+	launcher_ipc_writer_init(&writer);
+	CHECK(launcher_ipc_build_frame(&writer, (uint8_t)LAUNCHER_IPC_HELLO,
+				       0, body.data, body.len));
+	launcher_ipc_writer_reset(&body);
+	CHECK(launcher_ipc_send_all(fd, writer.data, writer.len));
+	launcher_ipc_writer_reset(&writer);
+	CHECK(raw_read_frame(fd, receiver, &type, &generation, &frame_body,
+			     &frame_len, 5000));
+	CHECK(type == (uint8_t)LAUNCHER_IPC_HELLO_ACK);
+	free(frame_body);
+	frame_body = NULL;
+
+	/* QUERY on generation 1 -> RESULTS for generation 1. */
+	launcher_ipc_writer_init(&body);
+	CHECK(launcher_ipc_writer_put_string(&body, "notes-hello",
+					     strlen("notes-hello")));
+	launcher_ipc_writer_init(&writer);
+	CHECK(launcher_ipc_build_frame(&writer, (uint8_t)LAUNCHER_IPC_QUERY,
+				       1, body.data, body.len));
+	launcher_ipc_writer_reset(&body);
+	CHECK(launcher_ipc_send_all(fd, writer.data, writer.len));
+	launcher_ipc_writer_reset(&writer);
+	CHECK(raw_read_frame(fd, receiver, &type, &generation, &frame_body,
+			     &frame_len, 8000));
+	CHECK(type == (uint8_t)LAUNCHER_IPC_RESULTS);
+	CHECK(generation == 1);
+	CHECK(body_contains(frame_body, frame_len, "notes-hello"));
+	free(frame_body);
+	launcher_ipc_receiver_destroy(receiver);
+	close(fd);
+}
+
 /* Raw-socket malformed frame: bad version must get ERROR+EOF. */
 static void test_raw_bad_version(const char *socket_path)
 {
@@ -783,6 +921,63 @@ int main(void)
 	results = NULL;
 	count = 0;
 
+	/* Incremental visibility: create/rename/delete become
+	 * searchable on the SAME submitted generation (the daemon
+	 * re-runs the current query after applying a catalogue
+	 * delta), with no new QUERY from the client. */
+	{
+		char *created = path_join(ph.fx.tree, "sub/brandnew-xyz.txt");
+		char *renamed = path_join(ph.fx.tree, "sub/renamed-xyz.txt");
+		uint64_t inc_gen = 0;
+
+		CHECK(created != NULL && renamed != NULL);
+		CHECK(query_wait(&ph, "brandnew-xyz", &results, &count,
+				 &inc_gen, 5000));
+		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
+				  "brandnew-xyz") < 0);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+
+		CHECK(write_file(created, "brand new\n"));
+		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
+					 8000));
+		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
+				  "brandnew-xyz") >= 0);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+
+		CHECK(rename(created, renamed) == 0);
+		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
+					 8000));
+		/* The old query no longer matches the moved file... */
+		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
+				  "brandnew-xyz") < 0);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+		/* ...but the new name is searchable. */
+		CHECK(query_wait(&ph, "renamed-xyz", &results, &count,
+				 &inc_gen, 8000));
+		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
+				  "renamed-xyz") >= 0);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+
+		CHECK(unlink(renamed) == 0);
+		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
+					 8000));
+		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
+				  "renamed-xyz") < 0);
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+		free(created);
+		free(renamed);
+	}
+
 	/* Calculator: ACK payload is the exact formatted value. */
 	index = query_until(&ph, "2+2", LAUNCHER_RESULT_CALCULATOR, "4",
 			    &results, &count, &gen, 5000);
@@ -888,6 +1083,7 @@ int main(void)
 	/* Malformed frame on the wire is rejected, daemon survives. */
 	launcher_ipc_client_destroy(ph.client);
 	ph.client = NULL;
+	test_raw_reconnect(ph.fx.socket_path);
 	test_raw_bad_version(ph.fx.socket_path);
 	/* Daemon accepts a fresh client afterwards. */
 	ph.client = launcher_ipc_client_create(ph.fx.socket_path);

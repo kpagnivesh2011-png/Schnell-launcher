@@ -43,6 +43,17 @@ launcher_daemon_service *launcher_daemon_service_create(
 void launcher_daemon_service_destroy(launcher_daemon_service *service);
 
 /*
+ * Client session lifecycle (called by the IPC server on
+ * accept/disconnect): begin resets all per-client state (current
+ * query, generation mapping, cached RESULTS) so a reconnecting
+ * client can never receive the previous session's results, and
+ * end clears it again. poll_results() delivers nothing while no
+ * session is active. Catalogue state is global and unaffected.
+ */
+void launcher_daemon_service_begin_session(launcher_daemon_service *service);
+void launcher_daemon_service_end_session(launcher_daemon_service *service);
+
+/*
  * Submit a client query for `client_generation`. Returns false on
  * error (empty engine generation). Only the latest query is kept;
  * the search engine supersedes older work itself.
@@ -59,9 +70,12 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
  * via the writer: build the frame with launcher_ipc_build_frame
  * using the echoed client generation). Returns 1 when a frame
  * body was produced, 0 when nothing new is ready, -1 on error.
- * Also refreshes the candidate catalogue when the index snapshot
- * generation changed, and re-runs the current query after such a
- * refresh so the client picks up index updates live.
+ * Also applies a prepared catalogue delta (prepared off-thread
+ * by the sync thread from DB changelog entries) when the engine
+ * is between searches, re-running the current query afterwards
+ * so the client picks up index updates live. Performs no
+ * status measurement; STATUS replies are the only caller of
+ * the expensive status path.
  */
 int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 					 launcher_ipc_writer *out_body,
@@ -87,6 +101,18 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 /* Latest index/status snapshot for STATUS replies. */
 void launcher_daemon_service_status(launcher_daemon_service *service,
 				    launcher_ipc_status *out_status);
+
+/*
+ * Notification fds for the serving loop's poll(): the engine fd
+ * becomes readable when new results are published; the catalogue
+ * fd becomes readable when a prepared catalogue delta is waiting
+ * to be applied. Drain either with read() until EAGAIN. -1 when
+ * unavailable. Owned by the service; do not use after destroy.
+ */
+int launcher_daemon_service_results_notification_fd(
+	const launcher_daemon_service *service);
+int launcher_daemon_service_catalogue_notification_fd(
+	const launcher_daemon_service *service);
 
 /* Number of candidates currently registered in the engine. */
 size_t launcher_daemon_service_candidate_count(

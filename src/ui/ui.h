@@ -117,6 +117,8 @@ typedef struct {
 	/* IPC */
 	launcher_ipc_client *ipc;
 	int64_t ipc_retry_ms; /* next connect-retry deadline (-1 = now) */
+	int64_t ipc_retry_delay_ms; /* current backoff step (10..200 ms) */
+	double wheel_accum;	       /* fractional wheel-step accumulator */
 	bool ipc_spawn_attempted;
 
 	/* Render (render.c) */
@@ -131,10 +133,20 @@ typedef struct {
 		int width;  /* buffer px */
 		int height; /* buffer px */
 		int scale;
+		int buffer_height; /* wl_buffer view height in px (<= the
+				    pool capacity height in `height`) */
 	} buffers[2];
 	int buffer_size_width; /* logical size buffers were built for */
+	char *text_scratch;	 /* reused measurement buffer (render.c) */
+	size_t text_scratch_cap;
+	size_t *highlight_positions; /* reused match-position scratch */
+	size_t highlight_cap;
 	int buffer_size_height;
-	bool frame_pending;
+	bool draw_deferred; /* a draw was requested while every
+			     buffer was busy/compositor-owned; the
+			     next buffer release turns this (and
+			     only this) back into dirty. A plain
+			     release must never redraw by itself. */
 	bool dirty;
 	FT_Library ft_library;
 	FT_Face ft_face;
@@ -174,6 +186,7 @@ void ui_input_home(launcher_ui *ui);
 void ui_input_end(launcher_ui *ui);
 void ui_input_select_all(launcher_ui *ui);
 void ui_input_move_selection(launcher_ui *ui, int delta);
+void ui_input_move_selection_clamped(launcher_ui *ui, int delta);
 void ui_input_apply_results(launcher_ui *ui, uint64_t generation,
 			     launcher_ipc_result *results, size_t count);
 void ui_input_activate_selected(launcher_ui *ui);

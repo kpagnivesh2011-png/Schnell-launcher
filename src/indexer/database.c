@@ -15,12 +15,13 @@
 
 #include "launcher/memory.h"
 
-#define LAUNCHER_SCHEMA_VERSION 1
+#define LAUNCHER_SCHEMA_VERSION 2
 
 struct launcher_database {
 	sqlite3 *conn;
 	char *path; /* owned copy, for backup naming */
 	bool recovered;
+	int cached_schema_version; /* 0 = unknown; immutable once read */
 	pthread_mutex_t mutex;
 	bool mutex_ready;
 };
@@ -177,22 +178,29 @@ static bool schema_matches_v1(sqlite3 *conn)
 	return ok && index == 11;
 }
 
-static bool table_exists(sqlite3 *conn)
+static bool table_exists(sqlite3 *conn, const char *name)
 {
 	sqlite3_stmt *stmt = NULL;
 	bool exists = false;
 
 	if (sqlite3_prepare_v2(conn,
 			       "SELECT 1 FROM sqlite_master WHERE type='table' "
-			       "AND name='files'",
+			       "AND name=?1",
 			       -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
 		exists = sqlite3_step(stmt) == SQLITE_ROW;
 	}
 	sqlite3_finalize(stmt);
 	return exists;
 }
 
-static bool create_schema_v1(sqlite3 *conn)
+static bool schema_matches_v2(sqlite3 *conn)
+{
+	return schema_matches_v1(conn) &&
+	       table_exists(conn, "changes") && table_exists(conn, "meta");
+}
+
+static bool create_schema_v2(sqlite3 *conn)
 {
 	static const char *const statements[] = {
 		"CREATE TABLE files ("
@@ -210,7 +218,15 @@ static bool create_schema_v1(sqlite3 *conn)
 		"CREATE INDEX files_basename_idx ON files(basename)",
 		"CREATE INDEX files_parent_idx ON files(parent_path)",
 		"CREATE INDEX files_kind_idx ON files(kind)",
-		"PRAGMA user_version=1",
+		"CREATE TABLE changes ("
+		" seq INTEGER PRIMARY KEY,"
+		" path TEXT NOT NULL,"
+		" deleted INTEGER NOT NULL)",
+		"CREATE TABLE meta ("
+		" key TEXT PRIMARY KEY,"
+		" value INTEGER NOT NULL)",
+		"INSERT INTO meta(key,value) VALUES('rev',0)",
+		"PRAGMA user_version=2",
 	};
 	size_t i;
 
@@ -224,6 +240,37 @@ static bool create_schema_v1(sqlite3 *conn)
 		}
 	}
 	return exec_simple(conn, "COMMIT");
+}
+
+/* v1 -> v2: add the changelog and rev counter in place. Existing
+ * rows are untouched; consumers baseline at the current rev after
+ * a snapshot, so no backfill entries are needed. */
+static bool migrate_v1_to_v2(sqlite3 *conn)
+{
+	static const char *const statements[] = {
+		"CREATE TABLE changes ("
+		" seq INTEGER PRIMARY KEY,"
+		" path TEXT NOT NULL,"
+		" deleted INTEGER NOT NULL)",
+		"CREATE TABLE meta ("
+		" key TEXT PRIMARY KEY,"
+		" value INTEGER NOT NULL)",
+		"INSERT INTO meta(key,value) VALUES('rev',0)",
+		"PRAGMA user_version=2",
+	};
+	size_t i;
+
+	if (!exec_simple(conn, "BEGIN IMMEDIATE")) {
+		return false;
+	}
+	for (i = 0; i < sizeof(statements) / sizeof(statements[0]); i++) {
+		if (!exec_simple(conn, statements[i])) {
+			exec_simple(conn, "ROLLBACK");
+			return false;
+		}
+	}
+	return exec_simple(conn, "COMMIT") ||
+	       (exec_simple(conn, "ROLLBACK"), false);
 }
 
 static sqlite3 *open_sqlite(const char *path)
@@ -309,7 +356,7 @@ static bool recover_corrupt(launcher_database *db)
 	if (db->conn == NULL) {
 		return false;
 	}
-	if (!create_schema_v1(db->conn)) {
+	if (!create_schema_v2(db->conn)) {
 		sqlite3_close(db->conn);
 		db->conn = NULL;
 		return false;
@@ -372,7 +419,20 @@ launcher_database *launcher_database_open(const char *path)
 		return NULL;
 	}
 	if (version == LAUNCHER_SCHEMA_VERSION) {
-		if (quick_ok(db->conn) && schema_matches_v1(db->conn)) {
+		if (quick_ok(db->conn) && schema_matches_v2(db->conn)) {
+			return db;
+		}
+		if (!recover_corrupt(db)) {
+			database_free(db);
+			return NULL;
+		}
+		return db;
+	}
+	if (version == 1) {
+		/* v1 database: migrate the changelog in place. */
+		if (quick_ok(db->conn) && schema_matches_v1(db->conn) &&
+		    migrate_v1_to_v2(db->conn) &&
+		    schema_matches_v2(db->conn)) {
 			return db;
 		}
 		if (!recover_corrupt(db)) {
@@ -382,14 +442,14 @@ launcher_database *launcher_database_open(const char *path)
 		return db;
 	}
 	/* version 0: brand-new database, or a foreign/legacy file */
-	if (table_exists(db->conn)) {
+	if (table_exists(db->conn, "files")) {
 		if (!recover_corrupt(db)) {
 			database_free(db);
 			return NULL;
 		}
 		return db;
 	}
-	if (!quick_ok(db->conn) || !create_schema_v1(db->conn)) {
+	if (!quick_ok(db->conn) || !create_schema_v2(db->conn)) {
 		if (!recover_corrupt(db)) {
 			database_free(db);
 			return NULL;
@@ -411,8 +471,12 @@ int launcher_database_schema_version(launcher_database *db)
 		return -1;
 	}
 	pthread_mutex_lock(&db->mutex);
-	if (!get_user_version(db->conn, &version)) {
+	if (db->cached_schema_version > 0) {
+		version = db->cached_schema_version;
+	} else if (!get_user_version(db->conn, &version)) {
 		version = -1;
+	} else {
+		db->cached_schema_version = version;
 	}
 	pthread_mutex_unlock(&db->mutex);
 	return version;
@@ -434,6 +498,158 @@ bool launcher_database_integrity_check(launcher_database *db)
 	ok = integrity_ok(db->conn);
 	pthread_mutex_unlock(&db->mutex);
 	return ok;
+}
+
+/* ---------------- changelog helpers (mutex held, in txn) ---------------- */
+
+/* Reserve `count` sequence numbers from the meta rev counter.
+ * Returns the base (first issued seq is base+1). Rolling back the
+ * surrounding transaction also rolls the counter back. */
+static bool change_reserve_locked(launcher_database *db, size_t count,
+				  uint64_t *out_base)
+{
+	sqlite3_stmt *stmt = NULL;
+	sqlite3_int64 base = 0;
+	bool ok = false;
+
+	if (sqlite3_prepare_v2(db->conn,
+			       "SELECT value FROM meta WHERE key='rev'", -1,
+			       &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_ROW) {
+		base = sqlite3_column_int64(stmt, 0);
+		ok = base >= 0 &&
+		     (uint64_t)count <= (uint64_t)INT64_MAX - (uint64_t)base;
+	}
+	sqlite3_finalize(stmt);
+	if (!ok) {
+		return false;
+	}
+	if (sqlite3_prepare_v2(db->conn,
+			       "UPDATE meta SET value=?1 WHERE key='rev'", -1,
+			       &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, base + (sqlite3_int64)count);
+		ok = sqlite3_step(stmt) == SQLITE_DONE;
+	} else {
+		ok = false;
+	}
+	sqlite3_finalize(stmt);
+	if (ok) {
+		*out_base = (uint64_t)base;
+	}
+	return ok;
+}
+
+static bool change_insert_locked(launcher_database *db, uint64_t seq,
+				 const char *path, int deleted)
+{
+	sqlite3_stmt *stmt = NULL;
+	bool ok = false;
+
+	if (sqlite3_prepare_v2(db->conn,
+			       "INSERT INTO changes(seq,path,deleted) "
+			       "VALUES(?1,?2,?3)",
+			       -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)seq);
+		sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(stmt, 3, deleted);
+		ok = sqlite3_step(stmt) == SQLITE_DONE;
+	}
+	sqlite3_finalize(stmt);
+	return ok;
+}
+
+/* Collect (strdup'd) paths equal to `path` or under it (LIKE
+ * pattern bind), in path order. Caller frees with
+ * free_collected_paths(). The array is initialised here. */
+static bool collect_matching_paths(sqlite3 *conn, const char *path,
+				   const char *pattern,
+				   launcher_array *out_paths)
+{
+	sqlite3_stmt *stmt = NULL;
+	bool ok = true;
+
+	memset(out_paths, 0, sizeof(*out_paths));
+	if (!launcher_array_init(out_paths, sizeof(char *))) {
+		return false;
+	}
+	if (sqlite3_prepare_v2(conn,
+			       "SELECT path FROM files WHERE path=?1 OR "
+			       "path LIKE ?2 ESCAPE '\\' ORDER BY path",
+			       -1, &stmt, NULL) != SQLITE_OK) {
+		ok = false;
+	} else {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(stmt, 2, pattern, -1, SQLITE_TRANSIENT);
+		for (;;) {
+			int rc = sqlite3_step(stmt);
+			const unsigned char *text;
+			char *copy;
+
+			if (rc == SQLITE_DONE) {
+				break;
+			}
+			if (rc != SQLITE_ROW) {
+				ok = false;
+				break;
+			}
+			text = sqlite3_column_text(stmt, 0);
+			copy = launcher_strdup(text != NULL
+						       ? (const char *)text
+						       : "");
+			if (copy == NULL ||
+			    !launcher_array_push(out_paths, &copy)) {
+				free(copy);
+				ok = false;
+				break;
+			}
+		}
+	}
+	sqlite3_finalize(stmt);
+	if (!ok) {
+		size_t i;
+
+		for (i = 0; i < out_paths->len; i++) {
+			free(((char **)out_paths->data)[i]);
+		}
+		launcher_array_deinit(out_paths);
+	}
+	return ok;
+}
+
+static void free_collected_paths(launcher_array *paths)
+{
+	size_t i;
+
+	if (paths->elem_size == 0) {
+		return;
+	}
+	for (i = 0; i < paths->len; i++) {
+		free(((char **)paths->data)[i]);
+	}
+	launcher_array_deinit(paths);
+}
+
+static bool log_collected_paths(launcher_database *db,
+				const launcher_array *paths, int deleted)
+{
+	uint64_t base = 0;
+	size_t i;
+
+	if (paths->len == 0) {
+		return true;
+	}
+	if (!change_reserve_locked(db, paths->len, &base)) {
+		return false;
+	}
+	for (i = 0; i < paths->len; i++) {
+		const char *path = ((char **)paths->data)[i];
+
+		if (!change_insert_locked(db, base + (uint64_t)i + 1, path,
+					  deleted)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* ---------------- writes (batched transactions) ---------------- */
@@ -461,6 +677,8 @@ static bool upsert_many_locked(launcher_database *db,
 		"device_id=excluded.device_id,inode_number=excluded.inode_number,"
 		"indexed_at=excluded.indexed_at";
 	sqlite3_stmt *stmt = NULL;
+	sqlite3_stmt *change_stmt = NULL;
+	uint64_t change_base = 0;
 	size_t i;
 	bool ok = true;
 
@@ -470,7 +688,14 @@ static bool upsert_many_locked(launcher_database *db,
 	if (!exec_simple(db->conn, "BEGIN IMMEDIATE")) {
 		return false;
 	}
-	if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+	if (!change_reserve_locked(db, count, &change_base) ||
+	    sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK ||
+	    sqlite3_prepare_v2(db->conn,
+			       "INSERT INTO changes(seq,path,deleted) "
+			       "VALUES(?1,?2,0)",
+			       -1, &change_stmt, NULL) != SQLITE_OK) {
+		sqlite3_finalize(stmt);
+		sqlite3_finalize(change_stmt);
 		exec_simple(db->conn, "ROLLBACK");
 		return false;
 	}
@@ -478,6 +703,16 @@ static bool upsert_many_locked(launcher_database *db,
 		const launcher_file_record *r = &records[i];
 		int rc;
 
+		sqlite3_bind_int64(change_stmt, 1,
+				   (sqlite3_int64)(change_base + (uint64_t)i + 1));
+		sqlite3_bind_text(change_stmt, 2, r->path, -1,
+				  SQLITE_TRANSIENT);
+		ok = sqlite3_step(change_stmt) == SQLITE_DONE;
+		sqlite3_reset(change_stmt);
+		sqlite3_clear_bindings(change_stmt);
+		if (!ok) {
+			break;
+		}
 		sqlite3_bind_text(stmt, 1, r->path, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(stmt, 2, r->basename, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(stmt, 3, r->parent_path, -1, SQLITE_TRANSIENT);
@@ -499,11 +734,16 @@ static bool upsert_many_locked(launcher_database *db,
 		sqlite3_clear_bindings(stmt);
 	}
 	sqlite3_finalize(stmt);
+	sqlite3_finalize(change_stmt);
 	if (!ok) {
 		exec_simple(db->conn, "ROLLBACK");
 		return false;
 	}
-	return exec_simple(db->conn, "COMMIT");
+	if (!exec_simple(db->conn, "COMMIT")) {
+		exec_simple(db->conn, "ROLLBACK");
+		return false;
+	}
+	return true;
 }
 
 bool launcher_database_upsert_many(launcher_database *db,
@@ -651,12 +891,14 @@ static char *escape_like_prefix(const char *prefix)
 	return result;
 }
 
-/* Caller has begun a transaction. */
-static bool delete_subtree_in_tx(sqlite3 *conn, const char *path)
+/* Caller has begun a transaction (mutex held). Logs a delete
+ * changelog entry for every removed row before deleting. */
+static bool delete_subtree_in_tx(launcher_database *db, const char *path)
 {
 	char *escaped = escape_like_prefix(path);
 	char *pattern;
 	sqlite3_stmt *stmt = NULL;
+	launcher_array affected = {0};
 	size_t escaped_len;
 	bool ok;
 
@@ -673,10 +915,16 @@ static bool delete_subtree_in_tx(sqlite3 *conn, const char *path)
 	memcpy(pattern + escaped_len, "/%", 3);
 	free(escaped);
 
-	ok = sqlite3_prepare_v2(
-		 conn,
-		 "DELETE FROM files WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'",
-		 -1, &stmt, NULL) == SQLITE_OK;
+	ok = collect_matching_paths(db->conn, path, pattern, &affected) &&
+	     log_collected_paths(db, &affected, 1);
+	free_collected_paths(&affected);
+	if (ok) {
+		ok = sqlite3_prepare_v2(
+			 db->conn,
+			 "DELETE FROM files WHERE path=?1 OR path LIKE ?2 "
+			 "ESCAPE '\\'",
+			 -1, &stmt, NULL) == SQLITE_OK;
+	}
 	if (ok) {
 		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(stmt, 2, pattern, -1, SQLITE_TRANSIENT);
@@ -696,7 +944,7 @@ bool launcher_database_delete_subtree(launcher_database *db, const char *path)
 	}
 	pthread_mutex_lock(&db->mutex);
 	ok = exec_simple(db->conn, "BEGIN IMMEDIATE") &&
-	     delete_subtree_in_tx(db->conn, path) &&
+	     delete_subtree_in_tx(db, path) &&
 	     exec_simple(db->conn, "COMMIT");
 	if (!ok) {
 		exec_simple(db->conn, "ROLLBACK");
@@ -774,7 +1022,7 @@ bool launcher_database_move_path(launcher_database *db, const char *old_path,
 				goto out;
 			}
 		}
-		ok = delete_subtree_in_tx(db->conn, new_path) &&
+		ok = delete_subtree_in_tx(db, new_path) &&
 		     sqlite3_prepare_v2(db->conn, update_sql, -1, &stmt,
 					NULL) == SQLITE_OK;
 		if (ok) {
@@ -793,6 +1041,39 @@ bool launcher_database_move_path(launcher_database *db, const char *old_path,
 		}
 		sqlite3_finalize(stmt);
 		stmt = NULL;
+		if (ok) {
+			/* Log upserts for every moved row at its new
+			 * path (destination deletes were logged by
+			 * delete_subtree_in_tx above). */
+			char *new_escaped = escape_like_prefix(new_path);
+			char *new_pattern = NULL;
+
+			if (new_escaped == NULL) {
+				ok = false;
+			} else {
+				size_t new_len = strlen(new_escaped);
+
+				new_pattern = malloc(new_len + 3);
+				if (new_pattern == NULL) {
+					ok = false;
+				} else {
+					launcher_array moved = {0};
+
+					memcpy(new_pattern, new_escaped,
+					       new_len);
+					memcpy(new_pattern + new_len, "/%",
+					       3);
+					ok = collect_matching_paths(
+						     db->conn, new_path,
+						     new_pattern, &moved) &&
+					     log_collected_paths(db, &moved,
+								 0);
+					free_collected_paths(&moved);
+				}
+				free(new_escaped);
+				free(new_pattern);
+			}
+		}
 		if (ok) {
 			ok = exec_simple(db->conn, "COMMIT");
 		}
@@ -836,6 +1117,31 @@ bool launcher_database_delete_many(launcher_database *db,
 		pthread_mutex_unlock(&db->mutex);
 		return false;
 	}
+	{
+		/* One delete entry per requested path (missing paths
+		 * log a tombstone the consumer ignores). */
+		launcher_array requested = {0};
+		bool built = launcher_array_init(&requested,
+						 sizeof(char *));
+		size_t j;
+
+		for (j = 0; built && j < count; j++) {
+			char *copy = launcher_strdup(paths[j]);
+
+			if (copy == NULL ||
+			    !launcher_array_push(&requested, &copy)) {
+				free(copy);
+				built = false;
+			}
+		}
+		ok = built && log_collected_paths(db, &requested, 1);
+		free_collected_paths(&requested);
+		if (!ok) {
+			exec_simple(db->conn, "ROLLBACK");
+			pthread_mutex_unlock(&db->mutex);
+			return false;
+		}
+	}
 	if (sqlite3_prepare_v2(db->conn, "DELETE FROM files WHERE path=?1", -1,
 			       &stmt, NULL) != SQLITE_OK) {
 		exec_simple(db->conn, "ROLLBACK");
@@ -860,6 +1166,7 @@ bool launcher_database_delete_many(launcher_database *db,
 
 bool launcher_database_clear(launcher_database *db)
 {
+	uint64_t base = 0;
 	bool ok;
 
 	if (db == NULL || db->conn == NULL) {
@@ -867,6 +1174,8 @@ bool launcher_database_clear(launcher_database *db)
 	}
 	pthread_mutex_lock(&db->mutex);
 	ok = exec_simple(db->conn, "BEGIN IMMEDIATE") &&
+	     change_reserve_locked(db, 1, &base) &&
+	     change_insert_locked(db, base + 1, "", 2) &&
 	     exec_simple(db->conn, "DELETE FROM files") &&
 	     exec_simple(db->conn, "COMMIT");
 	if (!ok) {
@@ -991,6 +1300,104 @@ bool launcher_database_count(launcher_database *db, size_t *out_count)
 		}
 	}
 	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db->mutex);
+	return ok;
+}
+
+bool launcher_database_current_revision(launcher_database *db,
+					uint64_t *out_revision)
+{
+	sqlite3_stmt *stmt = NULL;
+	bool ok = false;
+
+	if (db == NULL || db->conn == NULL || out_revision == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&db->mutex);
+	if (sqlite3_prepare_v2(db->conn,
+			       "SELECT value FROM meta WHERE key='rev'", -1,
+			       &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_ROW) {
+		sqlite3_int64 value = sqlite3_column_int64(stmt, 0);
+
+		if (value >= 0) {
+			*out_revision = (uint64_t)value;
+			ok = true;
+		}
+	}
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db->mutex);
+	return ok;
+}
+
+bool launcher_database_changes_since(
+	launcher_database *db, uint64_t since_seq,
+	launcher_database_change_callback callback, void *context)
+{
+	sqlite3_stmt *stmt = NULL;
+	bool ok = true;
+
+	if (db == NULL || db->conn == NULL || callback == NULL ||
+	    since_seq > (uint64_t)INT64_MAX) {
+		return false;
+	}
+	pthread_mutex_lock(&db->mutex);
+	if (sqlite3_prepare_v2(db->conn,
+			       "SELECT seq,path,deleted FROM changes "
+			       "WHERE seq>?1 ORDER BY seq",
+			       -1, &stmt, NULL) != SQLITE_OK) {
+		ok = false;
+	} else {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)since_seq);
+		for (;;) {
+			int rc = sqlite3_step(stmt);
+			launcher_database_change change;
+
+			if (rc == SQLITE_DONE) {
+				break;
+			}
+			if (rc != SQLITE_ROW) {
+				ok = false;
+				break;
+			}
+			change.seq =
+				(uint64_t)sqlite3_column_int64(stmt, 0);
+			change.path =
+				(const char *)sqlite3_column_text(stmt, 1);
+			change.deleted = sqlite3_column_int(stmt, 2);
+			callback(context, &change);
+		}
+	}
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db->mutex);
+	return ok;
+}
+
+bool launcher_database_prune_changes(launcher_database *db,
+				     uint64_t upto_seq)
+{
+	sqlite3_stmt *stmt = NULL;
+	bool ok = false;
+
+	if (db == NULL || db->conn == NULL ||
+	    upto_seq > (uint64_t)INT64_MAX) {
+		return false;
+	}
+	pthread_mutex_lock(&db->mutex);
+	if (exec_simple(db->conn, "BEGIN IMMEDIATE") &&
+	    sqlite3_prepare_v2(db->conn,
+			       "DELETE FROM changes WHERE seq<=?1", -1,
+			       &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)upto_seq);
+		ok = sqlite3_step(stmt) == SQLITE_DONE;
+	}
+	sqlite3_finalize(stmt);
+	if (ok) {
+		ok = exec_simple(db->conn, "COMMIT");
+	}
+	if (!ok) {
+		exec_simple(db->conn, "ROLLBACK");
+	}
 	pthread_mutex_unlock(&db->mutex);
 	return ok;
 }
