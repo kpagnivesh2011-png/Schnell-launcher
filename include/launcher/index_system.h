@@ -118,6 +118,11 @@ bool launcher_index_system_snapshot(launcher_index_system *system,
  */
 uint64_t launcher_index_system_snapshot_generation(
 	launcher_index_system *system);
+
+/* Cheap atomic state read (no lock, no I/O): safe on hot paths
+ * that only need scanning/watching/error discrimination. */
+launcher_index_system_state launcher_index_system_get_state(
+	launcher_index_system *system);
 size_t launcher_index_system_indexed_entries(launcher_index_system *system);
 
 /*

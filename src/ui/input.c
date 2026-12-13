@@ -372,10 +372,40 @@ void ui_input_handle_ipc(launcher_ui *ui)
 	if (launcher_ipc_client_take_results(ui->ipc, &generation, &results,
 					     &count)) {
 		if (generation == ui->latest_generation) {
+			uint32_t state = 0;
+
 			ui_input_apply_results(ui, generation, results, count);
+			/* Catalogue completeness rides along with
+			 * the results just applied; stale generations
+			 * never update it (their results are dropped
+			 * above without reaching this point... except
+			 * the completeness of a superseded frame would
+			 * still describe the same catalogue, but keep
+			 * the rule simple: only applied results count). */
+			if (launcher_ipc_client_results_completeness(
+				    ui->ipc, &state, NULL, NULL) &&
+			    (!ui->catalogue_state_known ||
+			     ui->catalogue_state != state)) {
+				ui->catalogue_state = state;
+				ui->catalogue_state_known = true;
+				ui_render_invalidate(ui);
+			}
 		} else {
 			/* Obsolete generation: never display. */
 			launcher_ipc_results_free(results, count);
+		}
+	}
+	{
+		/* STATUS pushes (hello + transitions) also carry
+		 * completeness; consume without logging anything. */
+		launcher_ipc_status status;
+
+		if (launcher_ipc_client_status(ui->ipc, &status) &&
+		    (!ui->catalogue_state_known ||
+		     ui->catalogue_state != status.catalogue_state)) {
+			ui->catalogue_state = status.catalogue_state;
+			ui->catalogue_state_known = true;
+			ui_render_invalidate(ui);
 		}
 	}
 	ui_input_handle_ack(ui);

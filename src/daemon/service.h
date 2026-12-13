@@ -102,6 +102,13 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 void launcher_daemon_service_status(launcher_daemon_service *service,
 				    launcher_ipc_status *out_status);
 
+/* Cheap atomic read of the last derived catalogue completeness
+ * state (launcher_catalogue_state); refreshed whenever the
+ * serving/status paths derive it. For transition detection in
+ * the IPC server loop (STATUS pushes). */
+uint32_t launcher_daemon_service_catalogue_state(
+	const launcher_daemon_service *service);
+
 /*
  * Notification fds for the serving loop's poll(): the engine fd
  * becomes readable when new results are published; the catalogue

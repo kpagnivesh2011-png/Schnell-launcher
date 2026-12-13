@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,12 @@ struct launcher_daemon_service {
 	uint64_t latest_client_generation;
 	uint64_t latest_engine_generation;
 	uint64_t sent_engine_generation;
+	/* Catalogue state last encoded into RESULTS for this
+	 * session; a change re-runs the current query so the
+	 * client learns about completeness transitions (including
+	 * the final not-partial RESULTS after paging finishes). */
+	uint32_t notified_catalogue_state;
+	bool has_notified_catalogue_state;
 
 	/* Last RESULTS sent to the client (for ACTIVATE validation). */
 	cached_result cache[SERVICE_MAX_RESULTS];
@@ -120,9 +127,22 @@ struct launcher_daemon_service {
 	size_t pending_head;
 	size_t pending_tail;
 	size_t pending_depth;
-	bool initial_loading; /* sync thread: paging the warm DB */
+	_Atomic bool initial_loading; /* sync thread: paging the warm DB */
 	char *initial_cursor; /* sync thread: last paged path */
-	bool force_snapshot;  /* sync thread: rebuild via merge */
+	_Atomic bool force_snapshot;  /* sync thread: rebuild via merge */
+	/* Catalogue completeness (see launcher_catalogue_state in
+	 * ipc.h): written by the sync thread at load transitions and
+	 * by the serving thread when deltas apply; read via atomics
+	 * on the serving/status paths. */
+	_Atomic bool catalogue_initial_done;
+	_Atomic bool catalogue_failed;
+	_Atomic bool catalogue_any_files;
+	_Atomic uint32_t catalogue_state;
+	/* True when the DB held rows at startup: paging those rows
+	 * in completes the catalogue (the coordinator's reconcile
+	 * scan is background verification). Fresh/empty DBs are
+	 * READY only once the first coordinator scan finishes. */
+	bool catalogue_warm_db;
 	bool index_started;   /* sync thread: coordinator started */
 
 	pthread_mutex_t sync_mutex;
@@ -393,7 +413,10 @@ static bool cache_store(launcher_daemon_service *service,
 }
 
 static bool encode_cached_results(launcher_daemon_service *service,
-				  launcher_ipc_writer *out_body)
+				  launcher_ipc_writer *out_body,
+				  uint32_t catalogue_state,
+				  uint64_t catalogue_revision,
+				  uint32_t candidate_count)
 {
 	launcher_ipc_writer body;
 	size_t i;
@@ -422,6 +445,14 @@ static bool encode_cached_results(launcher_daemon_service *service,
 			launcher_ipc_writer_reset(&body);
 			return false;
 		}
+	}
+	/* v1 extension: catalogue completeness for this result set
+	 * (older clients ignore the trailing fields). */
+	if (!launcher_ipc_writer_put_u32be(&body, catalogue_state) ||
+	    !launcher_ipc_writer_put_u64be(&body, catalogue_revision) ||
+	    !launcher_ipc_writer_put_u32be(&body, candidate_count)) {
+		launcher_ipc_writer_reset(&body);
+		return false;
 	}
 	*out_body = body;
 	return true;
@@ -1279,13 +1310,16 @@ static void initial_load_step(launcher_daemon_service *service)
 		service->initial_loading = false;
 		free(service->initial_cursor);
 		service->initial_cursor = NULL;
+		signal_catalogue_notify(service);
 		return;
 	}
 	if (page.len == 0) {
 		mirrored_array_free(page.items, 0);
 		service->initial_loading = false;
+		atomic_store(&service->catalogue_initial_done, true);
 		free(service->initial_cursor);
 		service->initial_cursor = NULL;
+		signal_catalogue_notify(service);
 		pthread_mutex_lock(&service->sync_mutex);
 		service->sync_wakeup = true;
 		pthread_mutex_unlock(&service->sync_mutex);
@@ -1352,13 +1386,42 @@ static void initial_load_step(launcher_daemon_service *service)
 		service->initial_loading = false;
 		free(service->initial_cursor);
 		service->initial_cursor = NULL;
+		signal_catalogue_notify(service);
 		return;
 	}
+	atomic_store(&service->catalogue_any_files, true);
 	store_pending_delta(service, NULL, 0, upserts, upsert_count,
 			    service->last_rev);
 	mirrored_array_free(page.items, page.len);
 	free(service->initial_cursor);
 	service->initial_cursor = cursor;
+}
+
+/* Catalogue-state bookkeeping for delta preparation outcomes
+ * (sync thread): a successful snapshot merge completes the
+ * initial load; any preparation failure marks the catalogue
+ * FAILED (never silently ready) until a later delta succeeds. */
+static void catalogue_note_snapshot_result(launcher_daemon_service *service,
+					   bool ok)
+{
+	if (ok) {
+		atomic_store(&service->catalogue_initial_done, true);
+		atomic_store(&service->catalogue_failed, false);
+	} else {
+		atomic_store(&service->catalogue_failed, true);
+		signal_catalogue_notify(service);
+	}
+}
+
+static void catalogue_note_delta_result(launcher_daemon_service *service,
+					bool ok)
+{
+	if (ok) {
+		atomic_store(&service->catalogue_failed, false);
+	} else {
+		atomic_store(&service->catalogue_failed, true);
+		signal_catalogue_notify(service);
+	}
 }
 
 static void prepare_catalogue_delta(launcher_daemon_service *service)
@@ -1377,7 +1440,8 @@ static void prepare_catalogue_delta(launcher_daemon_service *service)
 	}
 	if (service->force_snapshot) {
 		service->force_snapshot = false;
-		(void)prepare_snapshot_delta(service);
+		catalogue_note_snapshot_result(service,
+					       prepare_snapshot_delta(service));
 		return;
 	}
 	if (!launcher_index_system_current_revision(service->index_system,
@@ -1390,7 +1454,8 @@ static void prepare_catalogue_delta(launcher_daemon_service *service)
 	if (current - service->last_rev > CATALOGUE_SNAPSHOT_THRESHOLD) {
 		/* Large delta: skip collecting (and strdup'ing) every
 		 * changelog path just to discard it for the merge. */
-		prepare_snapshot_delta(service);
+		catalogue_note_snapshot_result(service,
+					       prepare_snapshot_delta(service));
 		return;
 	}
 	if (!launcher_index_system_changes_since(service->index_system,
@@ -1405,15 +1470,18 @@ static void prepare_catalogue_delta(launcher_daemon_service *service)
 		pthread_mutex_lock(&service->sync_mutex);
 		service->applied_rev = current;
 		pthread_mutex_unlock(&service->sync_mutex);
+		atomic_store(&service->catalogue_failed, false);
 		changes_free(&changes);
 		return;
 	}
 	if (changes.len > CATALOGUE_SNAPSHOT_THRESHOLD) {
 		changes_free(&changes);
-		(void)prepare_snapshot_delta(service);
+		catalogue_note_snapshot_result(service,
+					       prepare_snapshot_delta(service));
 		return;
 	}
-	(void)prepare_small_delta(service, &changes);
+	catalogue_note_delta_result(service,
+				    prepare_small_delta(service, &changes));
 	changes_free(&changes);
 }
 
@@ -1513,6 +1581,13 @@ launcher_daemon_service *launcher_daemon_service_create(
 		return NULL;
 	}
 	service->notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	atomic_init(&service->initial_loading, false);
+	atomic_init(&service->force_snapshot, false);
+	atomic_init(&service->catalogue_initial_done, false);
+	atomic_init(&service->catalogue_failed, false);
+	atomic_init(&service->catalogue_any_files, false);
+	atomic_init(&service->catalogue_state,
+		    (uint32_t)LAUNCHER_CATALOGUE_INITIALIZING);
 	if (pthread_mutex_init(&service->sync_mutex, NULL) != 0) {
 		free(service);
 		return NULL;
@@ -1597,6 +1672,8 @@ launcher_daemon_service *launcher_daemon_service_create(
 				   service->db_path);
 		goto fail;
 	}
+	service->catalogue_warm_db = launcher_index_system_indexed_entries(
+					     service->index_system) > 0;
 
 	memset(&app_config, 0, sizeof(app_config));
 	if (service->application_dir_count > 0) {
@@ -1722,6 +1799,9 @@ static void session_reset(launcher_daemon_service *service)
 	service->latest_client_generation = 0;
 	service->latest_engine_generation = 0;
 	service->sent_engine_generation = 0;
+	service->notified_catalogue_state =
+		LAUNCHER_CATALOGUE_NOT_INITIALIZED;
+	service->has_notified_catalogue_state = false;
 }
 
 void launcher_daemon_service_begin_session(launcher_daemon_service *service)
@@ -1770,6 +1850,69 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 	service->latest_client_generation = client_generation;
 	service->latest_engine_generation = engine_generation;
 	return true;
+}
+
+/* Derive the current catalogue completeness state (see
+ * launcher_catalogue_state in ipc.h) and refresh the cached
+ * atomic copy. Cheap: one brief sync_mutex lock for the pending
+ * depth/applied revision plus atomic flag loads; called only on
+ * the serving/status paths, never per candidate. */
+static uint32_t service_derive_catalogue_state(
+	launcher_daemon_service *service, uint64_t *out_revision,
+	uint32_t *out_pending)
+{
+	uint32_t pending;
+	uint64_t revision;
+	uint32_t state;
+
+	pthread_mutex_lock(&service->sync_mutex);
+	pending = (uint32_t)service->pending_depth;
+	revision = service->applied_rev;
+	pthread_mutex_unlock(&service->sync_mutex);
+	if (atomic_load(&service->catalogue_failed)) {
+		state = LAUNCHER_CATALOGUE_FAILED;
+	} else if (!atomic_load(&service->catalogue_initial_done)) {
+		state = atomic_load(&service->catalogue_any_files)
+				? LAUNCHER_CATALOGUE_PARTIAL
+				: LAUNCHER_CATALOGUE_INITIALIZING;
+	} else if (pending > 0 || atomic_load(&service->force_snapshot)) {
+		state = atomic_load(&service->catalogue_any_files)
+				? LAUNCHER_CATALOGUE_PARTIAL
+				: LAUNCHER_CATALOGUE_INITIALIZING;
+	} else if (!service->catalogue_warm_db) {
+		/* Fresh DB: paging an empty DB proves nothing; ready
+		 * only when the first coordinator scan completes
+		 * (WATCHING) with nothing pending. */
+		launcher_index_system_state index_state =
+			launcher_index_system_get_state(service->index_system);
+
+		if (index_state == LAUNCHER_INDEX_SYSTEM_ERROR) {
+			state = LAUNCHER_CATALOGUE_FAILED;
+		} else if (index_state == LAUNCHER_INDEX_SYSTEM_WATCHING) {
+			state = LAUNCHER_CATALOGUE_READY;
+		} else {
+			state = atomic_load(&service->catalogue_any_files)
+					? LAUNCHER_CATALOGUE_PARTIAL
+					: LAUNCHER_CATALOGUE_INITIALIZING;
+		}
+	} else {
+		state = LAUNCHER_CATALOGUE_READY;
+	}
+	atomic_store(&service->catalogue_state, state);
+	if (out_revision != NULL) {
+		*out_revision = revision;
+	}
+	if (out_pending != NULL) {
+		*out_pending = pending;
+	}
+	return state;
+}
+
+uint32_t launcher_daemon_service_catalogue_state(
+	const launcher_daemon_service *service)
+{
+	return service != NULL ? atomic_load(&service->catalogue_state)
+			       : (uint32_t)LAUNCHER_CATALOGUE_NOT_INITIALIZED;
 }
 
 /* Apply a prepared catalogue delta between searches. The
@@ -1832,6 +1975,9 @@ static void apply_pending_delta(launcher_daemon_service *service)
 			break; /* engine busy: head delta retained */
 		}
 		pending_arrays_free(removals, upserts, upsert_count);
+		if (upsert_count > 0) {
+			atomic_store(&service->catalogue_any_files, true);
+		}
 		if (upsert_count > 4096) {
 			malloc_trim(0);
 		}
@@ -1872,6 +2018,29 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 	 * flag check). No index-status measurement of any kind on
 	 * this path — expired status work is STATUS-only. */
 	(void)apply_pending_delta(service);
+	{
+		/* Completeness transition (e.g. paging finished with
+		 * no further delta to apply): re-run the current
+		 * query once so the client receives results carrying
+		 * the new state instead of stale partial ones. The
+		 * client generation is unchanged, so generation
+		 * safety is preserved. */
+		uint32_t state = service_derive_catalogue_state(service, NULL,
+								NULL);
+
+		if (service->session_active && service->has_current_query &&
+		    service->sent_engine_generation != 0 &&
+		    service->has_notified_catalogue_state &&
+		    state != service->notified_catalogue_state) {
+			uint64_t fresh = launcher_search_submit(
+				service->engine, service->current_query);
+
+			if (fresh != 0) {
+				service->latest_engine_generation = fresh;
+				service->sent_engine_generation = 0;
+			}
+		}
+	}
 	if (!service->session_active || !service->has_current_query) {
 		return 0; /* nothing deliverable to this session */
 	}
@@ -1887,8 +2056,21 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 	if (!cache_store(service, service->results, count)) {
 		return -1;
 	}
-	if (!encode_cached_results(service, out_body)) {
-		return -1;
+	{
+		uint64_t revision = 0;
+		uint32_t pending = 0;
+		uint32_t state = service_derive_catalogue_state(
+			service, &revision, &pending);
+
+		(void)pending;
+		if (!encode_cached_results(
+			    service, out_body, state, revision,
+			    (uint32_t)launcher_search_candidate_count(
+				    service->engine))) {
+			return -1;
+		}
+		service->notified_catalogue_state = state;
+		service->has_notified_catalogue_state = true;
 	}
 	service->sent_engine_generation = engine_generation;
 	*out_client_generation = service->latest_client_generation;
@@ -2047,6 +2229,15 @@ void launcher_daemon_service_status(launcher_daemon_service *service,
 	}
 	out_status->candidate_count =
 		(uint32_t)launcher_search_candidate_count(service->engine);
+	{
+		uint64_t revision = 0;
+		uint32_t pending = 0;
+
+		out_status->catalogue_state = service_derive_catalogue_state(
+			service, &revision, &pending);
+		out_status->catalogue_revision = revision;
+		out_status->pending_count = pending;
+	}
 }
 
 size_t launcher_daemon_service_candidate_count(

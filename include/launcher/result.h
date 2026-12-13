@@ -24,13 +24,16 @@ typedef enum {
  * engine is destroyed (registration only appends, so they stay valid
  * across later registrations and queries).
  *
- * rank_tier: 3 = exact case-insensitive match, 2 = prefix match,
- * 1 = other subsequence match, over the best of the candidate's
- * title, basename and full text (plan §6.2). Ordering is: web
- * results after all local results, then tier, then relevance_score
- * (fzy quality capped + prefix/name/type bonuses), then the capped
- * usage_score, then raw fzy score, then registration sequence —
- * fully deterministic (see launcher/search.h).
+ * rank_tier: 3 = exact case-insensitive match, 2 = prefix match
+ * (whole-field prefix in any field, or a token-prefix — the query
+ * as a prefix of a word/token — inside a name field for
+ * multi-byte queries), 1 = other subsequence match, over the best
+ * of the candidate's title, basename and full text (plan §6.2).
+ * Ordering is: web results after all local results, then tier,
+ * then relevance_score (fzy quality capped + prefix/name/
+ * token-exact/type bonuses), then the capped usage_score, then
+ * raw fzy score, then registration sequence — fully deterministic
+ * (see launcher/search.h).
  */
 typedef struct {
 	uint64_t candidate_id;		/* stable caller-supplied id */

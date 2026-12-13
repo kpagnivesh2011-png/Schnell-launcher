@@ -16,6 +16,7 @@ launcher_ranking_weights launcher_ranking_default_weights(void)
 	launcher_ranking_weights weights;
 
 	weights.prefix_bonus = LAUNCHER_RANK_PREFIX_BONUS;
+	weights.token_exact_bonus = LAUNCHER_RANK_TOKEN_EXACT_BONUS;
 	weights.name_bonus = LAUNCHER_RANK_NAME_BONUS;
 	weights.type_bonus[LAUNCHER_RESULT_APPLICATION] =
 		LAUNCHER_RANK_TYPE_BONUS_APPLICATION;
@@ -46,6 +47,7 @@ bool launcher_ranking_weights_valid(const launcher_ranking_weights *weights)
 		return false;
 	}
 	if (!bonus_valid(weights->prefix_bonus) ||
+	    !bonus_valid(weights->token_exact_bonus) ||
 	    !bonus_valid(weights->name_bonus) ||
 	    !bonus_valid(weights->max_usage_boost) ||
 	    weights->recency_half_life_seconds <= 0) {

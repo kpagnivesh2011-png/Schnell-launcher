@@ -247,6 +247,16 @@ static void topk_insert(launcher_result *results, size_t *count,
 	size_t move_to;
 	size_t i;
 
+	/* O(1) rejection against the last incumbent: the list is
+	 * kept sorted by ranks_before, so a candidate that does not
+	 * rank before the last entry cannot enter a full list (nor
+	 * replace a duplicate, which ranks before it). Broad-query
+	 * scans mostly reject here instead of scanning every slot. */
+	if (*count == capacity && *count > 0 &&
+	    !ranks_before(candidate, &results[*count - 1])) {
+		return;
+	}
+
 	/* Rank position first (numeric compares only): when the
 	 * list is full and the candidate ranks after every
 	 * incumbent it cannot enter the top-K — nor replace a
@@ -383,10 +393,192 @@ static double clamp_quality(double score)
 	return score;
 }
 
+/* ---------------- token (word) matching ----------------
+ * Tokens are runs of token characters (ASCII alphanumerics plus
+ * non-ASCII bytes) split at separators (space, '-', '_', '/', '.',
+ * ...), at lower->upper camel transitions, and at letter<->digit
+ * transitions. A field has a token-prefix match when the query is a
+ * case-insensitive prefix of the text starting at some token start
+ * ("code" in "T3 Code", "terminal" in "Foot Terminal ...",
+ * "report" in "bug_report.md"), and a token-exact match when a
+ * whole token equals the query. Token scans are O(field length)
+ * with a cheap first-byte reject per token start. */
+
+enum {
+	TOKEN_CLASS_OTHER = 0,
+	TOKEN_CLASS_LOWER,
+	TOKEN_CLASS_UPPER,
+	TOKEN_CLASS_DIGIT,
+	TOKEN_CLASS_NONASCII
+};
+
+static inline int token_char_class(unsigned char c)
+{
+	if (c >= 'a' && c <= 'z') {
+		return TOKEN_CLASS_LOWER;
+	}
+	if (c >= 'A' && c <= 'Z') {
+		return TOKEN_CLASS_UPPER;
+	}
+	if (c >= '0' && c <= '9') {
+		return TOKEN_CLASS_DIGIT;
+	}
+	if (c >= 128) {
+		return TOKEN_CLASS_NONASCII;
+	}
+	return TOKEN_CLASS_OTHER;
+}
+
+static inline bool token_start_from_classes(int prev, int cur)
+{
+	if (cur == TOKEN_CLASS_OTHER) {
+		return false;
+	}
+	if (prev == TOKEN_CLASS_OTHER) {
+		return true;
+	}
+	if (prev == TOKEN_CLASS_LOWER && cur == TOKEN_CLASS_UPPER) {
+		return true;
+	}
+	if ((prev == TOKEN_CLASS_LOWER || prev == TOKEN_CLASS_UPPER ||
+	     prev == TOKEN_CLASS_NONASCII) &&
+	    cur == TOKEN_CLASS_DIGIT) {
+		return true;
+	}
+	if (prev == TOKEN_CLASS_DIGIT &&
+	    (cur == TOKEN_CLASS_LOWER || cur == TOKEN_CLASS_UPPER ||
+	     cur == TOKEN_CLASS_NONASCII)) {
+		return true;
+	}
+	return false;
+}
+
+static inline bool is_token_start(const char *field, size_t i)
+{
+	if (i == 0) {
+		return true;
+	}
+	return token_start_from_classes(
+		token_char_class((unsigned char)field[i - 1]),
+		token_char_class((unsigned char)field[i]));
+}
+
+static bool field_token_prefix(const char *field, const char *query)
+{
+	size_t len = strlen(field);
+	size_t i;
+	int prev_class = TOKEN_CLASS_OTHER;
+
+	if (len == 0) {
+		return false;
+	}
+	/* Position 0 is always a candidate start (whole-field
+	 * prefix), even when it is a separator byte. */
+	if (starts_with_ignore_case(field, query)) {
+		return true;
+	}
+	for (i = 0; i < len; i++) {
+		int cur_class = token_char_class((unsigned char)field[i]);
+
+		if (i > 0 && token_start_from_classes(prev_class, cur_class) &&
+		    starts_with_ignore_case(field + i, query)) {
+			return true;
+		}
+		prev_class = cur_class;
+	}
+	return false;
+}
+
+static bool equal_ignore_case_n(const char *a, const char *b, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (ascii_lower((unsigned char)a[i]) !=
+		    ascii_lower((unsigned char)b[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool field_token_exact(const char *field, const char *query)
+{
+	size_t len = strlen(field);
+	size_t query_len = strlen(query);
+	size_t i;
+	size_t token_begin = SIZE_MAX;
+	int prev_class = TOKEN_CLASS_OTHER;
+
+	if (query_len == 0) {
+		return false;
+	}
+	/* Single pass carrying the previous class: a token ends at
+	 * the next token start, at a separator, or at end of field. */
+	for (i = 0; i < len; i++) {
+		int cur_class = token_char_class((unsigned char)field[i]);
+		bool starts = cur_class != TOKEN_CLASS_OTHER &&
+			      (i == 0 ||
+			       token_start_from_classes(prev_class, cur_class));
+
+		if (starts) {
+			if (token_begin != SIZE_MAX &&
+			    i - token_begin == query_len &&
+			    equal_ignore_case_n(field + token_begin, query,
+						query_len)) {
+				return true;
+			}
+			token_begin = i;
+		} else if (cur_class == TOKEN_CLASS_OTHER) {
+			if (token_begin != SIZE_MAX &&
+			    i - token_begin == query_len &&
+			    equal_ignore_case_n(field + token_begin, query,
+						query_len)) {
+				return true;
+			}
+			token_begin = SIZE_MAX;
+		}
+		prev_class = cur_class;
+	}
+	return token_begin != SIZE_MAX && len - token_begin == query_len &&
+	       equal_ignore_case_n(field + token_begin, query, query_len);
+}
+
+/*
+ * Upper bound on the vendored fzy score for a needle of length
+ * needle_len matched inside a haystack of length haystack_len
+ * (constants from vendor/fzy/config.h: bonuses <= 0.9, consecutive
+ * bonus 1.0, leading/trailing gaps -0.005, inner gaps -0.01). The
+ * best alignment matches the first character with bonus at most
+ * 0.9, every later character consecutively (at most 1.0), and pays
+ * at least 0.005 for every haystack character that is not a matched
+ * character (leading before the first match at -0.005, inner skips
+ * at -0.01, trailing after the last match at -0.005), giving
+ * 0.9 + (n-1)*1.0 - 0.005*(m-n). A small epsilon guards the
+ * floating-point rounding gap between this closed form and the
+ * DP's repeated additions. Exact-length matches score +infinity
+ * in fzy and are handled by callers via the tier-3 path, never by
+ * this bound (callers check field lengths themselves).
+ */
+static double fzy_score_upper_bound(size_t needle_len, size_t haystack_len)
+{
+	if (needle_len == 0 || haystack_len < needle_len) {
+		return -INFINITY;
+	}
+	return 0.9 + (double)(needle_len - 1) -
+	       0.005 * (double)(haystack_len - needle_len) + 1e-6;
+}
+
 /*
  * Evaluate one candidate against the query over its title, basename
  * and full text (plan §6.2 fields 1-3 and 6). False if no field is a
- * subsequence match. No allocation.
+ * subsequence match. No allocation. Fields are evaluated
+ * name-first (title, basename, then text): the short name fields
+ * usually decide the match, and the long text field (a full path
+ * or an application corpus) is then scored only when it can still
+ * improve the tier or the best score (see the skip test inside).
+ * Tier 2 is a whole-field prefix or a token-prefix in any field;
+ * token_exact_name records a whole-token match in a name field.
  */
 static bool evaluate_candidate(const struct launcher_search_engine *engine,
 			       const char *query, uint64_t generation,
@@ -402,11 +594,21 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	} matched_scores[3];
 	bool any = false;
 	bool best_is_name = false;
+	bool token_exact_name = false;
+	/* Cached text-field prefix scans from the skip test below,
+	 * reused by the tier computation for the same field. */
+	bool text_scan_known = false;
+	bool text_scan_starts = false;
+	bool text_scan_token = false;
 	int best_field = 0;
 	double best_score = 0.0;
 	double quality;
 	int tier = 1;
 	int f;
+	int oi;
+	size_t query_len = strlen(query);
+	/* Name fields first (title, basename), full text last. */
+	static const int field_order[3] = {1, 2, 0};
 
 	fields[0] = cand->text;
 	is_name_field[0] = false;
@@ -414,29 +616,82 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	is_name_field[1] = true;
 	fields[2] = cand->text + cand->basename_offset;
 	is_name_field[2] = true;
+	matched_scores[0].matched = false;
+	matched_scores[0].score = 0.0;
+	matched_scores[1].matched = false;
+	matched_scores[1].score = 0.0;
+	matched_scores[2].matched = false;
+	matched_scores[2].score = 0.0;
 
-	for (f = 0; f < 3; f++) {
+	for (oi = 0; oi < 3; oi++) {
 		double field_score = 0.0;
 		bool field_matched = false;
 		bool reused = false;
 
-		/* Reuse the score when a field repeats an earlier
-		 * string (common: title == text, title == basename,
-		 * or basename == whole text). Equality was computed
-		 * once at registration (field_flags). The name-field
-		 * bonus below still applies per field. */
-		if (f == 1 && (cand->field_flags & 1U) != 0) {
-			field_matched = matched_scores[0].matched;
-			field_score = matched_scores[0].score;
-			reused = true;
-		} else if (f == 2 && cand->basename_offset == 0) {
-			field_matched = matched_scores[0].matched;
-			field_score = matched_scores[0].score;
-			reused = true;
-		} else if (f == 2 && (cand->field_flags & 2U) != 0) {
+		f = field_order[oi];
+		/* Reuse the score when a field repeats an already
+		 * evaluated string (common: title == text,
+		 * title == basename, or basename == whole text).
+		 * Equality was computed once at registration
+		 * (field_flags). The name-field bonus below still
+		 * applies per field. */
+		if (f == 2 && (cand->field_flags & 2U) != 0) {
 			field_matched = matched_scores[1].matched;
 			field_score = matched_scores[1].score;
 			reused = true;
+		} else if (f == 0 && (cand->field_flags & 1U) != 0) {
+			field_matched = matched_scores[1].matched;
+			field_score = matched_scores[1].score;
+			reused = true;
+		} else if (f == 0 && cand->basename_offset == 0) {
+			field_matched = matched_scores[2].matched;
+			field_score = matched_scores[2].score;
+			reused = true;
+		}
+		/* Skip the long text field's DP when the name fields
+		 * already matched and text provably cannot improve
+		 * either the tier or the best score: its score is at
+		 * most fzy_score_upper_bound(query_len, text_len), its
+		 * tier at most the exact/token-prefix tier of text,
+		 * and it earns no token-exact credit (only name fields
+		 * do; the basename==text case took the reuse path
+		 * above). An exact text field is tier 3 and never
+		 * skipped unless the tier is already 3. */
+		if (f == 0 && !reused && any) {
+			bool text_cannot_help = false;
+
+			if ((size_t)cand->text_len < query_len) {
+				text_cannot_help = true;
+			} else {
+				int text_tier_ub;
+				double text_score_ub;
+
+				text_scan_starts = starts_with_ignore_case(
+					fields[0], query);
+				text_scan_token = false;
+				text_scan_known = true;
+				if ((size_t)cand->text_len == query_len &&
+				    launcher_str_eq_ignore_ascii_case(query,
+								      fields[0])) {
+					text_tier_ub = 3;
+				} else if (text_scan_starts || text_scan_token) {
+					text_tier_ub = 2;
+				} else {
+					text_tier_ub = 1;
+				}
+				text_score_ub = fzy_score_upper_bound(
+					query_len, cand->text_len);
+				if (text_tier_ub < tier ||
+				    (text_tier_ub == tier &&
+				     text_score_ub <= best_score)) {
+					text_cannot_help = true;
+				}
+			}
+			if (text_cannot_help) {
+				matched_scores[f].matched = false;
+				matched_scores[f].score = 0.0;
+				continue;
+			}
 		}
 		if (!reused) {
 			if (!launcher_matcher_score(query, fields[f],
@@ -452,11 +707,52 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 		if (!matched_scores[f].matched) {
 			continue;
 		}
-		if (launcher_str_eq_ignore_ascii_case(query, fields[f])) {
-			tier = 3;
-		} else if (tier < 2 &&
-			   starts_with_ignore_case(fields[f], query)) {
-			tier = 2;
+		/* Tier/token scans run once per distinct string: a
+		 * reused field is byte-identical to the field its
+		 * score came from, whose scans already applied. */
+		if (!reused) {
+			if (launcher_str_eq_ignore_ascii_case(query,
+							      fields[f])) {
+				tier = 3;
+			} else if (tier < 2) {
+				/* Token-prefix tier promotion comes from
+				 * name fields (title/basename; for apps
+				 * the basename is the whole corpus).
+				 * A token match only in the long text
+				 * field (a path component) stays tier 1
+				 * and ranks by fzy quality there, which
+				 * also keeps the top-K bound effective
+				 * for path-token queries. Whole-field
+				 * prefix counts from any field. */
+				bool starts;
+				bool token_prefix;
+
+				if (f == 0 && text_scan_known) {
+					starts = text_scan_starts;
+					token_prefix = false;
+				} else {
+					starts = starts_with_ignore_case(
+						fields[f], query);
+					token_prefix =
+						!starts && query_len >= 2 &&
+						is_name_field[f] &&
+						field_token_prefix(fields[f],
+								   query);
+				}
+				if (starts || token_prefix) {
+					tier = 2;
+				}
+			}
+			/* Token-exact credit requires a multi-byte query
+			 * for the same reason token-prefix tier does:
+			 * a one-byte token match ("f" in "f0") is too
+			 * common to discriminate (fzy's boundary bonus
+			 * already credits it in quality). */
+			if (query_len >= 2 && is_name_field[f] &&
+			    !token_exact_name &&
+			    field_token_exact(fields[f], query)) {
+				token_exact_name = true;
+			}
 		}
 		if (!any || field_score > best_score ||
 		    (field_score == best_score && is_name_field[f] &&
@@ -490,6 +786,8 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	out->relevance_score =
 		quality + (tier == 2 ? engine->ranking_weights.prefix_bonus : 0.0) +
 		(best_is_name ? engine->ranking_weights.name_bonus : 0.0) +
+		(token_exact_name ? engine->ranking_weights.token_exact_bonus
+				  : 0.0) +
 		engine->ranking_weights.type_bonus[cand->type];
 	/* usage_score is identically 0 for never-used candidates
 	 * (frequency term 0, recency gated on use_count > 0, and
@@ -654,6 +952,14 @@ static bool single_char_cannot_enter(
 			folded ||
 		(unsigned char)ascii_lower((unsigned char)basename[0]) ==
 			folded;
+	/* Tier 2 for one-byte queries is whole-field prefix only:
+	 * a token-initial match ("some token starts with this
+	 * byte") is too common to discriminate, and fzy's boundary
+	 * bonus already credits it in the quality term. Keeping
+	 * the tier definition at field-prefix here preserves the
+	 * O(1) tier rejection this bound exists for (token-prefix
+	 * tier promotion applies to queries of length >= 2 in
+	 * evaluate_candidate / general_cannot_enter). */
 	tier_ub = first_matches ? 2 : 1;
 	if (tier_ub < last->rank_tier) {
 		return true;
@@ -672,6 +978,8 @@ static bool single_char_cannot_enter(
 		return false;
 	}
 	score_ub = ub_by_len[min_len > 1024 ? 1024 : min_len];
+	/* No token-exact term: one-byte queries never earn it
+	 * (see evaluate_candidate). */
 	relevance_ub =
 		clamp_quality(score_ub) +
 		(tier_ub == 2 ? engine->ranking_weights.prefix_bonus : 0.0) +
@@ -803,6 +1111,125 @@ static bool single_char_cannot_enter(
 	return cand->sequence > last->sequence;
 }
 
+/*
+ * Multi-character top-K bound rejection (the general-query analogue
+ * of single_char_cannot_enter). When the result list is full, a
+ * candidate can be skipped without any DP work when registration
+ * metadata plus cheap token scans prove it ranks after the last
+ * incumbent:
+ *
+ * - No field is at least query-length long -> no field can contain
+ *   the query as a subsequence at all.
+ * - Tier upper bound: 3 only when some field is exactly the query
+ *   (length + case-insensitive equality, checked directly), else
+ *   2 when text or title has a token-prefix match (basename tokens
+ *   are a subset of text tokens), else 1. Below the incumbent's
+ *   tier -> cannot enter.
+ * - Score upper bound: fzy_score_upper_bound over the shortest
+ *   field that could match gives the best possible fzy quality;
+ *   relevance is then bounded by adding only the bonuses the
+ *   candidate could possibly earn: prefix when tier_ub is 2,
+ *   name/token-exact only when a name field actually contains
+ *   the query as a subsequence (token-exact checked exactly),
+ *   plus the type bonus. Exact-tier candidates use the exact
+ *   quality constant.
+ *
+ * Rejection requires the relevance bound to fall strictly below
+ * the incumbent's relevance with a 0.01 safety margin, so floating
+ * point wobble in the bound can never flip a close call: anything
+ * within the margin falls through to full evaluation. Like the
+ * single-character path, a duplicate of an incumbent ranks after
+ * it by the same total order, so bounding against the last entry
+ * alone is sound.
+ */
+static bool general_cannot_enter(const struct launcher_search_engine *engine,
+				 const stored_candidate *cand,
+				 const char *query, size_t query_len,
+				 const launcher_result *last)
+{
+	const char *basename = cand->text + cand->basename_offset;
+	int tier_ub = 1;
+	size_t shortest_usable = 0;
+	bool have_usable = false;
+	size_t lens[3];
+	double score_ub;
+	double quality_ub;
+	double relevance_ub;
+	int i;
+
+	lens[0] = cand->text_len;
+	lens[1] = cand->title_len;
+	lens[2] = cand->basename_len;
+	for (i = 0; i < 3; i++) {
+		if (lens[i] >= query_len &&
+		    (!have_usable || lens[i] < shortest_usable)) {
+			shortest_usable = lens[i];
+			have_usable = true;
+		}
+	}
+	if (!have_usable) {
+		return true; /* no field can contain the query */
+	}
+	if ((lens[0] == query_len &&
+	     launcher_str_eq_ignore_ascii_case(query, cand->text)) ||
+	    (lens[1] == query_len &&
+	     launcher_str_eq_ignore_ascii_case(query, cand->title)) ||
+	    (lens[2] == query_len &&
+	     launcher_str_eq_ignore_ascii_case(query, basename))) {
+		tier_ub = 3;
+	} else if (starts_with_ignore_case(cand->text, query) ||
+		   field_token_prefix(cand->title, query) ||
+		   ((cand->field_flags & 2U) == 0 &&
+		    field_token_prefix(basename, query))) {
+		tier_ub = 2;
+	}
+	if (tier_ub < last->rank_tier) {
+		return true;
+	}
+	if (tier_ub > last->rank_tier) {
+		return false;
+	}
+	/* Name-field presence decides which bonuses are even
+	 * possible: a path-only match (query subsequence only in
+	 * the long text field) earns neither the name bonus nor
+	 * token-exact credit, and its quality is bounded by the
+	 * text length, not the shortest field. The has_match scans
+	 * are O(field length) with a simple fold compare, still far
+	 * cheaper than a DP evaluation. */
+	{
+		bool name_possible =
+			launcher_matcher_has_match(query, cand->title) ||
+			launcher_matcher_has_match(query, basename);
+		size_t ub_len = shortest_usable;
+		double name_bonus = engine->ranking_weights.name_bonus;
+		double token_bonus = 0.0;
+
+		if (!name_possible) {
+			/* Text-only bound; whether text actually
+			 * contains the subsequence is decided by the
+			 * full evaluation (re-scanning here would
+			 * duplicate its has_match pass). */
+			ub_len = cand->text_len;
+			name_bonus = 0.0;
+		} else if (field_token_exact(cand->title, query) ||
+			   ((cand->field_flags & 2U) == 0 &&
+			    field_token_exact(basename, query))) {
+			token_bonus =
+				engine->ranking_weights.token_exact_bonus;
+		}
+		score_ub = fzy_score_upper_bound(query_len, ub_len);
+		quality_ub = tier_ub == 3 ? LAUNCHER_RANK_EXACT_QUALITY
+					  : clamp_quality(score_ub);
+		relevance_ub = quality_ub +
+			       (tier_ub == 2
+					? engine->ranking_weights.prefix_bonus
+					: 0.0) +
+			       name_bonus + token_bonus +
+			       engine->ranking_weights.type_bonus[cand->type];
+	}
+	return relevance_ub < last->relevance_score - 0.01;
+}
+
 /* Scan the whole catalogue for the worker's current query. Fills
  * engine->worker_results/worker_count. Returns false if the search
  * was cancelled (obsolete or shutting down) part-way through. */
@@ -840,6 +1267,7 @@ static bool run_search(struct launcher_search_engine *engine,
 		double ub_by_len[1025];
 		bool single_char =
 			local_query[0] != '\0' && local_query[1] == '\0';
+		size_t query_len = strlen(local_query);
 
 		if (single_char) {
 			double envelope = -INFINITY;
@@ -856,6 +1284,18 @@ static bool run_search(struct launcher_search_engine *engine,
 		}
 		query_signature_build(local_query, &signature);
 		now_unix_ns = wall_clock_unix_ns();
+		/* Adaptive general bound: if it rejects almost
+		 * nothing over the first 4096 attempts (query shapes
+		 * where incumbents sit within bound slack of the
+		 * upper bound, e.g. common-token file queries), stop
+		 * paying its scans for the rest of this query and go
+		 * straight to evaluation. Results are identical
+		 * either way (the bound is exactness-preserving);
+		 * only the cost path changes. */
+		size_t bound_attempts = 0;
+		size_t bound_rejects = 0;
+		bool bound_enabled = !single_char && query_len >= 2;
+
 		for (i = 0; i < total; i++) {
 			launcher_result result;
 
@@ -876,6 +1316,24 @@ static bool run_search(struct launcher_search_engine *engine,
 				    &engine->worker_results[engine->worker_count -
 							   1])) {
 				continue;
+			}
+			if (bound_enabled &&
+			    engine->worker_count == engine->max_results) {
+				bool cannot = general_cannot_enter(
+					engine, &candidates[i], local_query,
+					query_len,
+					&engine->worker_results[engine->worker_count -
+							   1]);
+
+				bound_attempts++;
+				if (cannot) {
+					bound_rejects++;
+					continue;
+				}
+				if (bound_attempts == 4096 &&
+				    bound_rejects * 10 < bound_attempts) {
+					bound_enabled = false;
+				}
 			}
 			if (!evaluate_candidate(engine, local_query,
 						generation, now_unix_ns,
@@ -1656,6 +2114,10 @@ bool launcher_search_apply_catalogue_delta(
 					prep->cand.letter_counts;
 				current.digit_counts =
 					prep->cand.digit_counts;
+				current.text_len = prep->cand.text_len;
+				current.title_len = prep->cand.title_len;
+				current.basename_len =
+					prep->cand.basename_len;
 				prep->cand.block = NULL;
 				prep->used = true;
 			}

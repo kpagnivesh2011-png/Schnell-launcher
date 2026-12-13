@@ -755,6 +755,15 @@ static uint64_t database_bytes(const char *db_path)
 	return total;
 }
 
+launcher_index_system_state launcher_index_system_get_state(
+	launcher_index_system *system)
+{
+	if (system == NULL) {
+		return LAUNCHER_INDEX_SYSTEM_STOPPED;
+	}
+	return (launcher_index_system_state)atomic_load(&system->state);
+}
+
 uint64_t launcher_index_system_snapshot_generation(
 	launcher_index_system *system)
 {

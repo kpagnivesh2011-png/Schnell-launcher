@@ -47,6 +47,12 @@
  *                                string text (action payload: full
  *                                path for files, expression for the
  *                                calculator, search term for web)
+ *                                [v1 extension, appended fields:
+ *                                u32be catalogue_state, u64be
+ *                                catalogue_revision, u32be
+ *                                candidate_count — receivers must
+ *                                tolerate them being absent (older
+ *                                daemon) and present]
  *   ACTIVATE   client->daemon  u8 result_type, u8[3] zero padding,
  *                                u32be result_index (index into the
  *                                RESULTS list for `generation`),
@@ -66,6 +72,11 @@
  *                                u32be candidate_count,
  *                                u32be index_state,
  *                                u32be watch_count
+ *                                [v1 extension, appended fields:
+ *                                u32be catalogue_state, u64be
+ *                                catalogue_revision, u32be
+ *                                pending_count — receivers must
+ *                                tolerate them being absent]
  *
  * Generation mapping: the client assigns monotonically increasing
  * generations to QUERYs. The daemon submits to the search engine
@@ -97,6 +108,17 @@ typedef enum {
 	LAUNCHER_IPC_PING = 8,
 	LAUNCHER_IPC_STATUS = 9
 } launcher_ipc_message_type;
+
+/* Catalogue completeness reported in RESULTS/STATUS extensions.
+ * NOT_INITIALIZED is also the safe default when an older daemon
+ * sends no extension: completeness is never claimed falsely. */
+typedef enum {
+	LAUNCHER_CATALOGUE_NOT_INITIALIZED = 0,
+	LAUNCHER_CATALOGUE_INITIALIZING = 1,
+	LAUNCHER_CATALOGUE_PARTIAL = 2,
+	LAUNCHER_CATALOGUE_READY = 3,
+	LAUNCHER_CATALOGUE_FAILED = 4
+} launcher_catalogue_state;
 
 typedef enum {
 	LAUNCHER_IPC_ERR_NONE = 0,
@@ -213,6 +235,10 @@ typedef struct {
 	uint32_t candidate_count;
 	uint32_t index_state;
 	uint32_t watch_count;
+	/* v1 extension fields (0 when the daemon sent none). */
+	uint32_t catalogue_state; /* launcher_catalogue_state */
+	uint64_t catalogue_revision;
+	uint32_t pending_count;
 } launcher_ipc_status;
 
 /*
@@ -274,6 +300,15 @@ bool launcher_ipc_client_take_results(launcher_ipc_client *client,
 				      uint64_t *out_generation,
 				      launcher_ipc_result **out,
 				      size_t *out_count);
+
+/* Completeness carried by the most recently received RESULTS
+ * (valid from its arrival until the next RESULTS; pair with
+ * take_results). False when that RESULTS had no extension fields
+ * (older daemon): callers must not treat the default state as
+ * ready. Outputs may be NULL individually. */
+bool launcher_ipc_client_results_completeness(
+	const launcher_ipc_client *client, uint32_t *out_catalogue_state,
+	uint64_t *out_catalogue_revision, uint32_t *out_candidate_count);
 void launcher_ipc_results_free(launcher_ipc_result *results, size_t count);
 
 /* Take a pending ACK (payload owned by caller, free() it). */

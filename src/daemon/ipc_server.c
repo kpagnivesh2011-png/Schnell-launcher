@@ -107,7 +107,12 @@ static bool send_status(int fd, launcher_daemon_service *service,
 					   status.snapshot_generation) &&
 	     launcher_ipc_writer_put_u32be(&body, status.candidate_count) &&
 	     launcher_ipc_writer_put_u32be(&body, status.index_state) &&
-	     launcher_ipc_writer_put_u32be(&body, status.watch_count);
+	     launcher_ipc_writer_put_u32be(&body, status.watch_count) &&
+	     /* v1 extension: catalogue completeness. */
+	     launcher_ipc_writer_put_u32be(&body, status.catalogue_state) &&
+	     launcher_ipc_writer_put_u64be(&body,
+					   status.catalogue_revision) &&
+	     launcher_ipc_writer_put_u32be(&body, status.pending_count);
 	if (ok) {
 		ok = send_frame(fd, (uint8_t)LAUNCHER_IPC_STATUS, generation,
 				body.data, body.len);
@@ -118,10 +123,13 @@ static bool send_status(int fd, launcher_daemon_service *service,
 
 /* Handle one decoded frame. Returns false when the connection
  * must be dropped (fatal send failure or protocol violation;
- * an ERROR reply is sent first where possible). */
+ * an ERROR reply is sent first where possible). The hello/state
+ * out-params track the HELLO-completed STATUS push so the serve
+ * loop's transition pushes never precede HELLO_ACK. */
 static bool handle_frame(launcher_daemon_service *service, int fd,
 			 uint8_t type, uint64_t generation,
-			 const unsigned char *body, size_t body_len)
+			 const unsigned char *body, size_t body_len,
+			 bool *hello_seen, uint32_t *last_pushed_state)
 {
 	launcher_ipc_reader reader;
 
@@ -147,6 +155,13 @@ static bool handle_frame(launcher_daemon_service *service, int fd,
 			return false;
 		}
 		launcher_ipc_writer_reset(&reply);
+		/* Push the current catalogue state immediately so a
+		 * (re)connecting client learns completeness without
+		 * polling; transitions are pushed by the serve loop. */
+		(void)send_status(fd, service, generation);
+		*hello_seen = true;
+		*last_pushed_state =
+			launcher_daemon_service_catalogue_state(service);
 		return true;
 	}
 	case LAUNCHER_IPC_QUERY: {
@@ -302,6 +317,9 @@ static void serve_client_inner(launcher_daemon_service *service, int fd,
 		launcher_daemon_service_catalogue_notification_fd(service);
 
 	LAUNCHER_LOG_INFO("daemon: client connected");
+	bool hello_seen = false;
+	uint32_t last_pushed_catalogue_state = UINT32_MAX;
+
 	while (!atomic_load(stop_requested)) {
 		struct pollfd pfd[3];
 		nfds_t nfds = 0;
@@ -335,6 +353,22 @@ static void serve_client_inner(launcher_daemon_service *service, int fd,
 				 * if the engine republishes, so log it. */
 				LAUNCHER_LOG_ERROR("daemon: result encoding "
 						   "failed");
+			}
+		}
+
+		/* Push catalogue-completeness transitions (STATUS is
+		 * the expensive measurement path, so this fires only
+		 * when the derived state actually changes). */
+		{
+			uint32_t catalogue_state =
+				launcher_daemon_service_catalogue_state(service);
+
+			if (hello_seen &&
+			    catalogue_state != last_pushed_catalogue_state) {
+				last_pushed_catalogue_state = catalogue_state;
+				if (!send_status(fd, service, 0)) {
+					break;
+				}
 			}
 		}
 
@@ -457,7 +491,9 @@ static void serve_client_inner(launcher_daemon_service *service, int fd,
 					memcpy(copy, body, body_len);
 				}
 				keep = handle_frame(service, fd, type,
-						    generation, copy, body_len);
+						    generation, copy, body_len,
+						    &hello_seen,
+						    &last_pushed_catalogue_state);
 				free(copy);
 				if (!keep) {
 					launcher_ipc_receiver_destroy(receiver);

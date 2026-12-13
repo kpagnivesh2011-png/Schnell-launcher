@@ -29,16 +29,20 @@
  *
  * Ranking (deterministic, plan §6.2/§3.7): web candidates always
  * follow local ones; then rank_tier (exact > prefix > subsequence,
- * over the best of title/basename/full text), then a relevance score
- * (capped fzy quality + prefix/name/type bonuses from
- * launcher_ranking_weights), then a capped usage score (recency and
- * frequency, strictly below max_usage_boost and only consulted after
- * relevance — never enough to cross a tier), then raw fzy score,
- * then registration sequence. Duplicates (same type and
- * case-insensitive text/title/subtitle) collapse to the best-ranked
- * copy. The result list is a bounded top-K (max_results from
- * create), maintained incrementally without sorting or allocating
- * per candidate.
+ * over the best of title/basename/full text, where prefix includes
+ * a whole-token prefix match inside a name field — title or
+ * basename, which for applications is the searchable corpus — for
+ * multi-byte queries), then a relevance score (capped fzy quality
+ * + prefix/name/token-exact/type bonuses from
+ * launcher_ranking_weights; a name-field token exactly equal to
+ * the query earns the token-exact bonus), then a capped usage
+ * score (recency and frequency, strictly below max_usage_boost and
+ * only consulted after relevance — never enough to cross a tier),
+ * then raw fzy score, then registration sequence. Duplicates (same
+ * type and case-insensitive text/title/subtitle) collapse to the
+ * best-ranked copy. The result list is a bounded top-K
+ * (max_results from create), maintained incrementally without
+ * sorting or allocating per candidate.
  *
  * Empty queries publish an empty result list under their generation.
  *
@@ -80,6 +84,7 @@ typedef struct {
  */
 typedef struct {
 	double prefix_bonus;
+	double token_exact_bonus;
 	double name_bonus;
 	double type_bonus[LAUNCHER_RESULT_TYPE_COUNT];
 	double max_usage_boost;

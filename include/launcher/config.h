@@ -31,6 +31,10 @@
  * well below one relevance point for the same reason (§3.7).
  */
 #define LAUNCHER_RANK_PREFIX_BONUS 5.0
+/* A whole token in a name field (title/basename) equal to the query
+ * ("Code" in "T3 Code", "Terminal" in Foot's generic name) beats a
+ * mere token prefix ("terminals", "modules"). */
+#define LAUNCHER_RANK_TOKEN_EXACT_BONUS 3.0
 #define LAUNCHER_RANK_NAME_BONUS 2.0 /* title/basename beat path-only */
 #define LAUNCHER_RANK_TYPE_BONUS_APPLICATION 1.0
 #define LAUNCHER_RANK_TYPE_BONUS_FILE 0.5

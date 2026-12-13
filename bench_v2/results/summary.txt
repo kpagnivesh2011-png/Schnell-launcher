@@ -1,0 +1,40 @@
+===== APP SEARCH (daemon IPC, backend only) =====
+firefox          [n=30 med=2.33 p95=4.23 min=2.05 max=4.47 sd=0.72] top1=directory:'com.android.proxyhandler' top5='directory:com.android.proxyhandler | directory:org.calyxos.backup.contacts | directory:com.google.android.goog'
+helium           [n=30 med=24.25 p95=29.89 min=22.91 max=52.81 sd=5.33] top1=application:'Helium Browser' top5='application:Helium Browser | file:helium-ab | file:helium.desktop | file:TransportSecurity | file:sh_25ad69521'
+code             [n=30 med=6.04 p95=11.86 min=4.93 max=19.53 sd=2.99] top1=application:'T3 Code' top5='application:T3 Code | directory:code_cache | directory:code_cache | directory:code_cache | directory:code_cach'
+terminal         [n=30 med=6.45 p95=9.80 min=6.11 max=10.75 sd=1.21] top1=application:'kitty' top5='application:kitty | application:Foot | file:terminal.sh | file:terminal.lua | directory:gnome_terminal'
+calc             [n=30 med=9.42 p95=12.27 min=8.65 max=12.92 sd=1.28] top1=file:'rofi-calc' top5='file:rofi-calc | file:fuzzel-calc | directory:calculator | file:calculator.h | file:calculator_internal.h'
+calculator       [n=30 med=12.53 p95=15.14 min=12.01 max=18.30 sd=1.28] top1=directory:'calculator' top5='directory:calculator | file:calculator.h | file:calculator_internal.h | file:test_calculator.c | file:ExactCal'
+f                [n=30 med=1.46 p95=2.68 min=1.18 max=3.15 sd=0.48] top1=application:'Foot' top5='application:Foot | application:Flameshot | application:Filelight | application:Foot Server | application:Foot '
+e                [n=30 med=1.71 p95=2.47 min=1.41 max=3.14 sd=0.39] top1=directory:'e0' top5='directory:e0 | directory:e1 | directory:e2 | directory:e3 | directory:e4'
+foot             [n=30 med=4.21 p95=5.54 min=3.96 max=6.34 sd=0.55] top1=application:'Foot' top5='application:Foot | directory:foot | directory:foot | application:Foot Server | application:Foot Client'
+report           [n=30 med=3.72 p95=6.28 min=3.42 max=8.63 sd=1.21] top1=file:'report.sh' top5='file:report.sh | file:report.lua | file:bug_report.md | file:bug_report.md | file:bug_report.yml'
+module           [n=30 med=10.82 p95=11.61 min=10.49 max=11.98 sd=0.34] top1=file:'module.ql' top5='file:module.ql | file:module.yang | file:module.modulemap | file:ModuleMetadata-16 | file:-ftb-build-module'
+zzzqqqnomatch    [n=30 med=0.97 p95=1.49 min=0.92 max=1.81 sd=0.20] top1=web:'Search Google for "zzzqqqnomatch"' top5='web:Search Google for "zzzqqqnomatch"'
+
+===== FILE SEARCH (daemon IPC, backend only) =====
+ds=10000   common_module    [n=20 med=10.35 p95=15.11 min=9.71 max=15.96 sd=1.98] top1='file-004201.py' comp=ready
+ds=10000   common_report    [n=20 med=13.68 p95=15.44 min=13.27 max=16.21 sd=0.73] top1='annual-report-2026-final-15.json' comp=ready
+ds=10000   broad_file       [n=20 med=3.97 p95=4.43 min=3.76 max=4.75 sd=0.25] top1='file-004201.py' comp=ready
+ds=10000   rare_needle      [n=20 med=0.60 p95=1.07 min=0.53 max=1.39 sd=0.21] top1='zzquixoticledger7734_report-5.py' comp=ready
+ds=10000   absent           [n=20 med=0.60 p95=0.81 min=0.53 max=0.82 sd=0.08] top1='Search Google for "qqqzzznotfound99"' comp=ready
+ds=10000   during-scan rare [n=2 med=0.23 p95=0.26 min=0.21 max=0.26 sd=0.03] comp=not_ready needle=no
+ds=10000   cold-restart first latency=22.822 comp=not_ready needle=no tag=spawn_to_ipc_ready_ms=33;spawn_to_first_result_ms=57;scan_ms=529
+ds=50000   common_module    [n=20 med=57.23 p95=73.14 min=53.68 max=74.21 sd=5.44] top1='file-042001.py' comp=ready
+ds=50000   common_report    [n=20 med=59.81 p95=64.23 min=58.02 max=70.74 sd=2.74] top1='annual-report-2026-final-15.json' comp=ready
+ds=50000   broad_file       [n=20 med=11.98 p95=12.73 min=11.20 max=12.86 sd=0.49] top1='file-004201.py' comp=ready
+ds=50000   rare_needle      [n=20 med=1.67 p95=2.50 min=1.51 max=3.11 sd=0.40] top1='zzquixoticledger7734_report-5.py' comp=ready
+ds=50000   absent           [n=20 med=1.68 p95=3.60 min=1.60 max=4.59 sd=0.74] top1='Search Google for "qqqzzznotfound99"' comp=ready
+ds=50000   during-scan rare [n=2 med=0.25 p95=0.29 min=0.20 max=0.29 sd=0.05] comp=not_ready needle=no
+ds=50000   cold-restart first latency=25.398 comp=not_ready needle=no tag=spawn_to_ipc_ready_ms=92;spawn_to_first_result_ms=119;scan_ms=1883
+ds=100000  common_module    [n=20 med=103.61 p95=121.28 min=99.50 max=126.20 sd=6.61] top1='file-042001.py' comp=ready
+ds=100000  common_report    [n=20 med=119.74 p95=125.93 min=116.53 max=127.52 sd=2.99] top1='annual-report-2026-final-15.json' comp=ready
+ds=100000  broad_file       [n=20 med=22.54 p95=30.87 min=21.66 max=31.01 sd=2.58] top1='file-004201.py' comp=ready
+ds=100000  rare_needle      [n=20 med=5.29 p95=8.19 min=3.41 max=8.28 sd=1.35] top1='zzquixoticledger7734_report-5.py' comp=ready
+ds=100000  absent           [n=20 med=3.55 p95=4.44 min=3.02 max=4.77 sd=0.42] top1='Search Google for "qqqzzznotfound99"' comp=ready
+ds=100000  during-scan rare [n=2 med=0.23 p95=0.29 min=0.16 max=0.29 sd=0.06] comp=not_ready needle=no
+ds=100000  cold-restart first latency=2.446 comp=not_ready needle=no tag=spawn_to_ipc_ready_ms=238;spawn_to_first_result_ms=311;scan_ms=3776
+
+===== STARTUP (GUI first buffer commit) =====
+warm         success=30/30 commit[n=30 med=58.80 p95=91.11 min=54.00 max=151.30 sd=18.53] enter_med=61.5 peakRSS_med=11384KB
+cold_daemon  success=30/30 commit[n=30 med=58.45 p95=79.27 min=55.20 max=116.80 sd=11.77] enter_med=60.6 peakRSS_med=11384KB

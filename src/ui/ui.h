@@ -113,6 +113,11 @@ typedef struct {
 	size_t selected;
 	size_t scroll_offset;
 	bool awaiting_ack;
+	/* Catalogue completeness from the daemon (RESULTS/STATUS);
+	 * known=false until the daemon reports it (older daemon or
+	 * not yet connected), in which case no indicator is shown. */
+	uint32_t catalogue_state;
+	bool catalogue_state_known;
 
 	/* IPC */
 	launcher_ipc_client *ipc;

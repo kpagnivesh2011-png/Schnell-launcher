@@ -812,6 +812,28 @@ void ui_render_draw(launcher_ui *ui)
 		cairo_font_extents_t font_extents;
 		double baseline;
 		double avail = width - 2.0 * (double)UI_PADDING;
+		const char *catalogue_indicator = NULL;
+		double catalogue_indicator_width = 0.0;
+
+		if (ui->catalogue_state_known &&
+		    ui->catalogue_state !=
+			    (uint32_t)LAUNCHER_CATALOGUE_READY &&
+		    ui->catalogue_state !=
+			    (uint32_t)LAUNCHER_CATALOGUE_NOT_INITIALIZED) {
+			catalogue_indicator =
+				ui->catalogue_state ==
+						(uint32_t)LAUNCHER_CATALOGUE_FAILED
+					? "index incomplete"
+					: "indexing\xe2\x80\xa6";
+			catalogue_indicator_width = text_width(
+				cr, ui, catalogue_indicator,
+				strlen(catalogue_indicator), 11.0);
+			if (avail > catalogue_indicator_width + 24.0) {
+				avail -= catalogue_indicator_width + 12.0;
+			} else {
+				catalogue_indicator = NULL;
+			}
+		}
 
 		apply_font(cr, ui, 17.0);
 		cairo_font_extents(cr, &font_extents);
@@ -863,6 +885,26 @@ void ui_render_draw(launcher_ui *ui)
 			cairo_move_to(cr, cursor_x, text_top);
 			cairo_line_to(cr, cursor_x, text_top + text_height);
 			cairo_stroke(cr);
+		}
+		/* Catalogue completeness hint at the right end of the
+		 * input row (only while indexing is incomplete). */
+		if (catalogue_indicator != NULL) {
+			cairo_font_extents_t small_extents;
+			double small_baseline;
+
+			apply_font(cr, ui, 11.0);
+			cairo_font_extents(cr, &small_extents);
+			small_baseline =
+				(double)UI_INPUT_HEIGHT / 2.0 +
+				(small_extents.ascent - small_extents.descent) /
+					2.0;
+			draw_text(cr, ui, catalogue_indicator,
+				  width - (double)UI_PADDING -
+					  catalogue_indicator_width,
+				  small_baseline, 11.0,
+				  catalogue_indicator_width,
+				  COLOUR_PLACEHOLDER_R, COLOUR_PLACEHOLDER_R,
+				  COLOUR_PLACEHOLDER_R + 0.04, 1.0, NULL, 0);
 		}
 	}
 

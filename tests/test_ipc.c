@@ -779,8 +779,18 @@ static void test_raw_reconnect(const char *socket_path)
 	launcher_ipc_writer_reset(&body);
 	CHECK(launcher_ipc_send_all(fd, writer.data, writer.len));
 	launcher_ipc_writer_reset(&writer);
-	CHECK(raw_read_frame(fd, receiver, &type, &generation, &frame_body,
-			     &frame_len, 8000));
+	/* Catalogue-state STATUS pushes may arrive first; skip
+	 * them (real clients dispatch by type) until RESULTS. */
+	do {
+		CHECK(raw_read_frame(fd, receiver, &type, &generation,
+				     &frame_body, &frame_len, 8000));
+		if (type == (uint8_t)LAUNCHER_IPC_RESULTS) {
+			break;
+		}
+		CHECK(type == (uint8_t)LAUNCHER_IPC_STATUS);
+		free(frame_body);
+		frame_body = NULL;
+	} while (true);
 	CHECK(type == (uint8_t)LAUNCHER_IPC_RESULTS);
 	CHECK(generation == 1);
 	CHECK(body_contains(frame_body, frame_len, "notes-hello"));
@@ -1009,6 +1019,39 @@ static void test_progressive_startup(void)
 						    "file-5999"));
 		CHECK(poll_until_found(service, "file-5999", 20000));
 		CHECK(wait_candidate_count(service, 6000, 20000));
+		{
+			/* Completeness derivation: valid states while
+			 * paging, READY once paging + pending deltas
+			 * have drained. */
+			launcher_ipc_status st;
+			int64_t deadline = now_ms() + 20000;
+			bool ready = false;
+
+			while (now_ms() < deadline && !ready) {
+				launcher_ipc_writer pbody;
+
+				launcher_daemon_service_status(service, &st);
+				CHECK(st.catalogue_state <=
+				      (uint32_t)LAUNCHER_CATALOGUE_FAILED);
+				CHECK(st.catalogue_state !=
+				      (uint32_t)LAUNCHER_CATALOGUE_FAILED);
+				if (st.catalogue_state ==
+				    (uint32_t)LAUNCHER_CATALOGUE_READY) {
+					ready = true;
+					break;
+				}
+				launcher_ipc_writer_init(&pbody);
+				(void)launcher_daemon_service_poll_results(
+					service, &pbody, &generation);
+				launcher_ipc_writer_reset(&pbody);
+				{
+					struct timespec ts = {0, 10 * 1000 * 1000};
+
+					nanosleep(&ts, NULL);
+				}
+			}
+			CHECK(ready);
+		}
 		launcher_daemon_service_destroy(service);
 		service = NULL;
 	}
@@ -1253,11 +1296,58 @@ int main(void)
 		CHECK(got_status);
 		if (got_status) {
 			CHECK(status.candidate_count > 0);
+			CHECK(status.catalogue_state <=
+			      (uint32_t)LAUNCHER_CATALOGUE_FAILED);
 			fprintf(stderr,
 				"test_ipc: status entries=%llu candidates=%u "
-				"state=%u\n",
+				"state=%u catalogue=%u\n",
 				(unsigned long long)status.indexed_entries,
-				status.candidate_count, status.index_state);
+				status.candidate_count, status.index_state,
+				status.catalogue_state);
+		}
+	}
+
+	/* Catalogue completeness: eventually READY via STATUS, and
+	 * a subsequent RESULTS carries READY completeness. */
+	{
+		launcher_ipc_status status;
+		int64_t deadline = now_ms() + 15000;
+		bool ready = false;
+
+		while (now_ms() < deadline && !ready) {
+			struct pollfd pfd;
+			int rc;
+
+			(void)launcher_ipc_client_send_ping(ph.client);
+			launcher_ipc_client_process(ph.client);
+			if (launcher_ipc_client_status(ph.client, &status) &&
+			    status.catalogue_state ==
+				    (uint32_t)LAUNCHER_CATALOGUE_READY) {
+				ready = true;
+				break;
+			}
+			pfd.fd = launcher_ipc_client_fd(ph.client);
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			rc = poll(&pfd, 1, 50);
+			(void)rc;
+		}
+		CHECK(ready);
+		CHECK(query_wait(&ph, "notes-hello", &results, &count, &gen,
+				 5000));
+		if (results != NULL) {
+			uint32_t state = 0;
+			uint64_t revision = 0;
+			uint32_t candidates = 0;
+
+			CHECK(launcher_ipc_client_results_completeness(
+				ph.client, &state, &revision, &candidates));
+			CHECK(state ==
+			      (uint32_t)LAUNCHER_CATALOGUE_READY);
+			CHECK(candidates > 0);
+			launcher_ipc_results_free(results, count);
+			results = NULL;
+			count = 0;
 		}
 	}
 

@@ -495,6 +495,205 @@ static void test_broad_query(void)
 	launcher_search_destroy(engine);
 }
 
+/* Benchmark regression suite (docs/LAUNCHER_COMPARISON.md §C.1):
+ * controlled catalogue mirroring real registration shapes (apps:
+ * corpus text + name title; dirs/files: full path text + basename
+ * title). Asserts ranking positions, not just presence. */
+enum {
+	ID_T3CODE = 100,
+	ID_FOOT = 101,
+	ID_HELIUM = 102,
+	ID_CALCULATOR_APP = 103,
+	ID_FIREFOX = 104,
+	ID_CODE_CACHE = 110,
+	ID_TERMINALS_DIR = 111,
+	ID_CALCULATOR_DIR = 112,
+	ID_FOOT_DIR = 113,
+	ID_REPORT_PDF = 120,
+	ID_ANNUAL_REPORT = 121,
+	ID_MODULE_FILE = 122,
+	ID_MODULES_DIR = 123
+};
+
+static void print_top5(const char *query, const launcher_result *results,
+		       size_t count)
+{
+	size_t i;
+	size_t shown = count < 5 ? count : 5;
+
+	printf("query=%s:", query);
+	for (i = 0; i < shown; i++) {
+		printf(" [%zu] id=%llu type=%d tier=%d rel=%.3f", i,
+		       (unsigned long long)results[i].candidate_id,
+		       (int)results[i].type, results[i].rank_tier,
+		       results[i].relevance_score);
+	}
+	printf("\n");
+}
+
+static void test_benchmark_regression(void)
+{
+	static const launcher_candidate cands[] = {
+		{.id = ID_T3CODE,
+		 .text = "T3 Code Desktop control surface for local "
+			 "coding agents t3code t3code",
+		 .title = "T3 Code",
+		 .subtitle = "Desktop control surface for local coding "
+			     "agents",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = ID_FOOT,
+		 .text = "Foot Terminal A wayland native terminal "
+			 "emulator shell prompt command commandline "
+			 "foot foot",
+		 .title = "Foot",
+		 .subtitle = "Terminal",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = ID_HELIUM,
+		 .text = "Helium Browser Web Browser helium "
+			 "helium-browser helium",
+		 .title = "Helium Browser",
+		 .subtitle = "Web Browser",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = ID_CALCULATOR_APP,
+		 .text = "Calculator calculator2 calculator",
+		 .title = "Calculator",
+		 .subtitle = "",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = ID_FIREFOX,
+		 .text = "Firefox Web Browser firefox firefox",
+		 .title = "Firefox",
+		 .subtitle = "Web Browser",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = ID_CODE_CACHE,
+		 .text = "/home/user/.cache/code_cache",
+		 .title = "code_cache",
+		 .subtitle = "/home/user/.cache",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+		{.id = ID_TERMINALS_DIR,
+		 .text = "/home/user/logs/terminals",
+		 .title = "terminals",
+		 .subtitle = "/home/user/logs",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+		{.id = ID_CALCULATOR_DIR,
+		 .text = "/home/user/project/src/calculator",
+		 .title = "calculator",
+		 .subtitle = "/home/user/project/src",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+		{.id = ID_FOOT_DIR,
+		 .text = "/home/user/.oh-my-zsh/plugins/foot",
+		 .title = "foot",
+		 .subtitle = "/home/user/.oh-my-zsh/plugins",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+		{.id = ID_REPORT_PDF,
+		 .text = "/home/user/documents/report-2026.pdf",
+		 .title = "report-2026.pdf",
+		 .subtitle = "/home/user/documents",
+		 .type = LAUNCHER_RESULT_FILE},
+		{.id = ID_ANNUAL_REPORT,
+		 .text = "/home/user/documents/annual-report.txt",
+		 .title = "annual-report.txt",
+		 .subtitle = "/home/user/documents",
+		 .type = LAUNCHER_RESULT_FILE},
+		{.id = ID_MODULE_FILE,
+		 .text = "/home/user/project/module-0042.c",
+		 .title = "module-0042.c",
+		 .subtitle = "/home/user/project",
+		 .type = LAUNCHER_RESULT_FILE},
+		{.id = ID_MODULES_DIR,
+		 .text = "/home/user/project/modules",
+		 .title = "modules",
+		 .subtitle = "/home/user/project",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+	};
+	launcher_result results[MAXR];
+	size_t count;
+	launcher_search_engine *engine =
+		make_engine(NULL, cands,
+			    sizeof(cands) / sizeof(cands[0]));
+
+	if (engine == NULL) {
+		return;
+	}
+
+	/* code: T3 Code (word "Code" in its name) must beat the
+	 * generic code_cache directory (benchmark §C.1 failure). */
+	count = run_query(engine, "code", results);
+	print_top5("code", results, count);
+	CHECK(count >= 2);
+	CHECK(find_id(results, count, ID_T3CODE) == 0);
+	CHECK(find_id(results, count, ID_T3CODE) <
+	      find_id(results, count, ID_CODE_CACHE));
+
+	/* terminal: Foot (GenericName "Terminal") must beat the
+	 * generic terminals directory. */
+	count = run_query(engine, "terminal", results);
+	print_top5("terminal", results, count);
+	CHECK(find_id(results, count, ID_FOOT) == 0);
+	CHECK(find_id(results, count, ID_FOOT) <
+	      find_id(results, count, ID_TERMINALS_DIR));
+
+	/* calc: Calculator app must beat the calculator directory. */
+	count = run_query(engine, "calc", results);
+	print_top5("calc", results, count);
+	CHECK(find_id(results, count, ID_CALCULATOR_APP) == 0);
+	CHECK(find_id(results, count, ID_CALCULATOR_APP) <
+	      find_id(results, count, ID_CALCULATOR_DIR));
+
+	/* calculator: exact name app beats exact basename directory
+	 * (type bonus within the exact tier). */
+	count = run_query(engine, "calculator", results);
+	print_top5("calculator", results, count);
+	CHECK(find_id(results, count, ID_CALCULATOR_APP) == 0);
+
+	/* firefox / helium / foot: named applications first. */
+	count = run_query(engine, "firefox", results);
+	print_top5("firefox", results, count);
+	CHECK(find_id(results, count, ID_FIREFOX) == 0);
+
+	count = run_query(engine, "helium", results);
+	print_top5("helium", results, count);
+	CHECK(find_id(results, count, ID_HELIUM) == 0);
+
+	count = run_query(engine, "foot", results);
+	print_top5("foot", results, count);
+	CHECK(find_id(results, count, ID_FOOT) == 0);
+	CHECK(find_id(results, count, ID_FOOT) <
+	      find_id(results, count, ID_FOOT_DIR));
+
+	/* report / module: legitimate file relevance preserved. */
+	count = run_query(engine, "report", results);
+	print_top5("report", results, count);
+	CHECK(find_id(results, count, ID_REPORT_PDF) == 0);
+	CHECK(find_id(results, count, ID_REPORT_PDF) <
+	      find_id(results, count, ID_ANNUAL_REPORT));
+
+	count = run_query(engine, "module", results);
+	print_top5("module", results, count);
+	CHECK(find_id(results, count, ID_MODULE_FILE) == 0);
+	CHECK(find_id(results, count, ID_MODULE_FILE) <
+	      find_id(results, count, ID_MODULES_DIR));
+
+	launcher_search_destroy(engine);
+
+	/* zzzqqqnomatch: only the Google fallback remains. */
+	engine = launcher_search_create_with_weights(MAXR, NULL);
+	CHECK(engine != NULL);
+	if (engine != NULL) {
+		CHECK(launcher_search_register_collection(
+			engine, cands, sizeof(cands) / sizeof(cands[0])));
+		CHECK(launcher_search_set_web_fallback_enabled(engine,
+							       true));
+		CHECK(launcher_search_start(engine));
+		count = run_query(engine, "zzzqqqnomatch", results);
+		print_top5("zzzqqqnomatch", results, count);
+		CHECK(count == 1);
+		if (count == 1) {
+			CHECK(results[0].type == LAUNCHER_RESULT_WEB);
+		}
+		launcher_search_destroy(engine);
+	}
+}
+
 int main(void)
 {
 	test_tiers_and_types();
@@ -504,6 +703,7 @@ int main(void)
 	test_deduplication();
 	test_configurable_weights();
 	test_broad_query();
+	test_benchmark_regression();
 
 	if (failures != 0) {
 		fprintf(stderr, "test_ranking: %d check(s) failed\n", failures);

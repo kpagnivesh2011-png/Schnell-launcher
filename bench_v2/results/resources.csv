@@ -1,0 +1,7 @@
+subject,phase,rss_kb,pss_kb,cpu_percent_1core
+daemon,idle_30s_after_watching,19860,16149,0.3
+daemon,supersede_trial0,19860,16149,8.645
+daemon,supersede_trial1,19860,16149,4.407
+daemon,supersede_trial2,19860,16149,5.955
+daemon,supersede_trial3,19860,16149,4.222
+daemon,supersede_trial4,19860,16149,4.413

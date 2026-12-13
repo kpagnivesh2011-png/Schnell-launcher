@@ -69,7 +69,11 @@ static void test_small_engine(void)
 	CHECK(generation == 1);
 	CHECK(count >= 1 && count <= 3);
 	if (count >= 1) {
-		CHECK(results[0].candidate_id == 1); /* Firefox, best prefix */
+		/* fire-notes.txt wins on a token-exact basename match
+		 * ("fire" is a whole token) over Firefox's token-prefix
+		 * match (see test_benchmark_regression in
+		 * test_ranking.c). */
+		CHECK(results[0].candidate_id == 3);
 	}
 	gen_fire = generation;
 
@@ -357,6 +361,124 @@ static bool starts_with_ci_oracle(const char *s, const char *prefix)
 	return true;
 }
 
+/* Token helpers mirroring the engine spec (src/search/engine.c):
+ * tokens split at separators, lower->upper transitions and
+ * letter<->digit transitions. */
+enum {
+	TC_OTHER_O = 0,
+	TC_LOWER_O,
+	TC_UPPER_O,
+	TC_DIGIT_O,
+	TC_NONASCII_O
+};
+
+static int token_class_oracle(unsigned char c)
+{
+	if (c >= 'a' && c <= 'z') {
+		return TC_LOWER_O;
+	}
+	if (c >= 'A' && c <= 'Z') {
+		return TC_UPPER_O;
+	}
+	if (c >= '0' && c <= '9') {
+		return TC_DIGIT_O;
+	}
+	if (c >= 128) {
+		return TC_NONASCII_O;
+	}
+	return TC_OTHER_O;
+}
+
+static bool is_token_start_oracle(const char *field, size_t i)
+{
+	int prev;
+	int cur;
+
+	if (i == 0) {
+		return true;
+	}
+	prev = token_class_oracle((unsigned char)field[i - 1]);
+	cur = token_class_oracle((unsigned char)field[i]);
+	if (cur == TC_OTHER_O) {
+		return false;
+	}
+	if (prev == TC_OTHER_O) {
+		return true;
+	}
+	if (prev == TC_LOWER_O && cur == TC_UPPER_O) {
+		return true;
+	}
+	if ((prev == TC_LOWER_O || prev == TC_UPPER_O ||
+	     prev == TC_NONASCII_O) &&
+	    cur == TC_DIGIT_O) {
+		return true;
+	}
+	if (prev == TC_DIGIT_O &&
+	    (cur == TC_LOWER_O || cur == TC_UPPER_O ||
+	     cur == TC_NONASCII_O)) {
+		return true;
+	}
+	return false;
+}
+
+static bool field_token_prefix_oracle(const char *field, const char *query)
+{
+	size_t len = strlen(field);
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (is_token_start_oracle(field, i) &&
+		    starts_with_ci_oracle(field + i, query)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool field_token_exact_oracle(const char *field, const char *query)
+{
+	size_t len = strlen(field);
+	size_t query_len = strlen(query);
+	size_t i;
+
+	if (query_len == 0) {
+		return false;
+	}
+	for (i = 0; i < len; i++) {
+		size_t end;
+
+		if (token_class_oracle((unsigned char)field[i]) == TC_OTHER_O ||
+		    !is_token_start_oracle(field, i)) {
+			continue;
+		}
+		end = i + 1;
+		while (end < len &&
+		       token_class_oracle((unsigned char)field[end]) !=
+			       TC_OTHER_O &&
+		       !is_token_start_oracle(field, end)) {
+			end++;
+		}
+		if (end - i == query_len) {
+			size_t k;
+			bool equal = true;
+
+			for (k = 0; k < query_len; k++) {
+				if (ascii_fold_oracle(
+					    (unsigned char)field[i + k]) !=
+				    ascii_fold_oracle(
+					    (unsigned char)query[k])) {
+					equal = false;
+					break;
+				}
+			}
+			if (equal) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static const char *basename_oracle(const char *text)
 {
 	const char *end = text + strlen(text);
@@ -442,6 +564,7 @@ static void check_oracle_query(launcher_search_engine *engine,
 		bool is_name[3];
 		bool any = false;
 		bool best_is_name = false;
+		bool token_exact_name = false;
 		int best_field = 0;
 		double best_score = 0.0;
 		int tier = 1;
@@ -465,8 +588,16 @@ static void check_oracle_query(launcher_search_engine *engine,
 							      fields[f])) {
 				tier = 3;
 			} else if (tier < 2 &&
-				   starts_with_ci_oracle(fields[f], query)) {
+				   (starts_with_ci_oracle(fields[f], query) ||
+				    (strlen(query) >= 2 && is_name[f] &&
+				     field_token_prefix_oracle(fields[f],
+							       query)))) {
 				tier = 2;
+			}
+			if (strlen(query) >= 2 && is_name[f] &&
+			    !token_exact_name &&
+			    field_token_exact_oracle(fields[f], query)) {
+				token_exact_name = true;
 			}
 			if (!any || field_score > best_score ||
 			    (field_score == best_score && is_name[f] &&
@@ -492,6 +623,7 @@ static void check_oracle_query(launcher_search_engine *engine,
 			quality +
 			(tier == 2 ? weights.prefix_bonus : 0.0) +
 			(best_is_name ? weights.name_bonus : 0.0) +
+			(token_exact_name ? weights.token_exact_bonus : 0.0) +
 			weights.type_bonus[spec->type];
 		entry->usage = launcher_ranking_usage_score(
 			&weights, spec->use_count, spec->last_used_unix_ns,
@@ -529,6 +661,21 @@ static void check_oracle_query(launcher_search_engine *engine,
 	/* kept temporarily holds the engine count for the CHECK below */
 	CHECK(kept == entry_count);
 	for (i = 0; i < kept && i < entry_count; i++) {
+		if (results[i].candidate_id != entries[i].spec->id ||
+		    results[i].relevance_score != entries[i].relevance ||
+		    results[i].score != entries[i].score) {
+			fprintf(stderr,
+				"oracle mismatch query=%s pos=%zu engine(id=%llu rel=%.6f score=%.6f tier=%d text=%s title=%s) oracle(id=%llu rel=%.6f score=%.6f tier=%d text=%s title=%s)\n",
+				query, i,
+				(unsigned long long)results[i].candidate_id,
+				results[i].relevance_score, results[i].score,
+				results[i].rank_tier, results[i].text,
+				results[i].title,
+				(unsigned long long)entries[i].spec->id,
+				entries[i].relevance, entries[i].score,
+				entries[i].tier, entries[i].spec->text,
+				entries[i].spec->title);
+		}
 		CHECK(results[i].candidate_id == entries[i].spec->id);
 		CHECK(results[i].type == entries[i].spec->type);
 		CHECK(results[i].rank_tier == entries[i].tier);

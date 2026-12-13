@@ -802,7 +802,7 @@ static int compute_timeout_ms(const launcher_ui *ui)
 
 int ui_run(launcher_ui *ui)
 {
-	bool initial_query_sent = false;
+	bool hello_done_prev = false;
 
 	if (ui == NULL || ui->display == NULL) {
 		return 1;
@@ -890,6 +890,15 @@ int ui_run(launcher_ui *ui)
 
 		/* IPC: connect retries, then drain + consume slots. */
 		if (!launcher_ipc_client_connected(ui->ipc)) {
+			if (ui->catalogue_state_known) {
+				/* Daemon went away: its last reported
+				 * completeness no longer describes the
+				 * (future) reconnected catalogue. */
+				ui->catalogue_state_known = false;
+				ui->catalogue_state =
+					LAUNCHER_CATALOGUE_NOT_INITIALIZED;
+				ui_render_invalidate(ui);
+			}
 			int64_t now = ui_now_ms();
 
 			if (now >= ui->ipc_retry_ms) {
@@ -913,12 +922,18 @@ int ui_run(launcher_ui *ui)
 				}
 			}
 		} else {
+			bool hello_done;
+
 			launcher_ipc_client_process(ui->ipc);
-			if (!initial_query_sent &&
-			    launcher_ipc_client_hello_done(ui->ipc)) {
-				initial_query_sent = true;
+			hello_done = launcher_ipc_client_hello_done(ui->ipc);
+			if (hello_done && !hello_done_prev) {
+				/* (Re)connect: submit the current query
+				 * text so results (and completeness)
+				 * refresh for this session instead of
+				 * showing a dead session's leftovers. */
 				ui_input_on_query_changed(ui);
 			}
+			hello_done_prev = hello_done;
 			ui_input_handle_ipc(ui);
 		}
 

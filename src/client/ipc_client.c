@@ -48,6 +48,11 @@ struct launcher_ipc_client {
 	uint64_t results_generation;
 	launcher_ipc_result *results;
 	size_t result_count;
+	/* Completeness extension from the latest RESULTS frame. */
+	bool results_completeness_known;
+	uint32_t results_catalogue_state;
+	uint64_t results_catalogue_revision;
+	uint32_t results_candidate_count;
 
 	bool has_ack;
 	uint64_t ack_generation;
@@ -86,6 +91,10 @@ static void clear_results(launcher_ipc_client *client)
 /* Drop every pending inbound slot from a previous session. */
 static void clear_pending_slots(launcher_ipc_client *client)
 {
+	client->results_completeness_known = false;
+	client->results_catalogue_state = LAUNCHER_CATALOGUE_NOT_INITIALIZED;
+	client->results_catalogue_revision = 0;
+	client->results_candidate_count = 0;
 	clear_results(client);
 	free(client->ack_payload);
 	client->ack_payload = NULL;
@@ -94,6 +103,26 @@ static void clear_pending_slots(launcher_ipc_client *client)
 	client->error_message = NULL;
 	client->has_error = false;
 	client->has_status = false;
+}
+
+bool launcher_ipc_client_results_completeness(
+	const launcher_ipc_client *client, uint32_t *out_catalogue_state,
+	uint64_t *out_catalogue_revision, uint32_t *out_candidate_count)
+{
+	if (client == NULL || !client->results_completeness_known) {
+		return false;
+	}
+	if (out_catalogue_state != NULL) {
+		*out_catalogue_state = client->results_catalogue_state;
+	}
+	if (out_catalogue_revision != NULL) {
+		*out_catalogue_revision =
+			client->results_catalogue_revision;
+	}
+	if (out_candidate_count != NULL) {
+		*out_candidate_count = client->results_candidate_count;
+	}
+	return true;
 }
 
 void launcher_ipc_results_free(launcher_ipc_result *results, size_t count)
@@ -412,6 +441,7 @@ static void handle_results(launcher_ipc_client *client, uint64_t generation,
 	if (client->server_max_results == 0) {
 		return;
 	}
+	client->results_completeness_known = false;
 	uint32_t count = 0;
 	launcher_ipc_result *results = NULL;
 	uint32_t i;
@@ -467,6 +497,26 @@ static void handle_results(launcher_ipc_client *client, uint64_t generation,
 		    results[i].text == NULL) {
 			launcher_ipc_results_free(results, i + 1);
 			return;
+		}
+	}
+	{
+		/* Optional v1 extension: catalogue completeness. An
+		 * older daemon's body ends after the last entry; the
+		 * reads simply fail and completeness stays unknown
+		 * (never falsely ready). */
+		uint32_t state = LAUNCHER_CATALOGUE_NOT_INITIALIZED;
+		uint64_t revision = 0;
+		uint32_t candidates = 0;
+
+		client->results_completeness_known =
+			launcher_ipc_reader_get_u32be(&reader, &state) &&
+			launcher_ipc_reader_get_u64be(&reader, &revision) &&
+			launcher_ipc_reader_get_u32be(&reader, &candidates) &&
+			state <= (uint32_t)LAUNCHER_CATALOGUE_FAILED;
+		if (client->results_completeness_known) {
+			client->results_catalogue_state = state;
+			client->results_catalogue_revision = revision;
+			client->results_candidate_count = candidates;
 		}
 	}
 	clear_results(client);
@@ -535,6 +585,7 @@ static void handle_frame(launcher_ipc_client *client, uint8_t type,
 	case LAUNCHER_IPC_STATUS: {
 		launcher_ipc_status status;
 
+		memset(&status, 0, sizeof(status));
 		if (launcher_ipc_reader_get_u64be(&reader,
 						  &status.indexed_entries) &&
 		    launcher_ipc_reader_get_u64be(
@@ -545,6 +596,23 @@ static void handle_frame(launcher_ipc_client *client, uint8_t type,
 						  &status.index_state) &&
 		    launcher_ipc_reader_get_u32be(&reader,
 						  &status.watch_count)) {
+			/* Optional v1 extension; absent on older
+			 * daemons, leaving the safe
+			 * NOT_INITIALIZED defaults. */
+			uint32_t state = LAUNCHER_CATALOGUE_NOT_INITIALIZED;
+			uint64_t revision = 0;
+			uint32_t pending = 0;
+
+			if (launcher_ipc_reader_get_u32be(&reader, &state) &&
+			    launcher_ipc_reader_get_u64be(&reader,
+							  &revision) &&
+			    launcher_ipc_reader_get_u32be(&reader,
+							  &pending) &&
+			    state <= (uint32_t)LAUNCHER_CATALOGUE_FAILED) {
+				status.catalogue_state = state;
+				status.catalogue_revision = revision;
+				status.pending_count = pending;
+			}
 			client->status = status;
 			client->has_status = true;
 		}

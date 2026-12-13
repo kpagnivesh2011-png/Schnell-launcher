@@ -1,0 +1,112 @@
+===== STARTUP (Test A) first_buffer_commit_ms =====
+warm         ours    success=30/30 commit[n=30 med=57.9 p95=68.5 min=51.7 max=86.3 sd=6.4] enter_med=59.4 framecb_med=n/a first_event_med=9.2 peakRSS_med=11408.0KB cpu_at_close_med=40.0ms close_ok=30/30
+             load1 range 2.06..2.77 median 2.33
+warm         fuzzel  success=30/30 commit[n=30 med=287.8 p95=319.2 min=269.9 max=327.8 sd=13.2] enter_med=290.1 framecb_med=300.6 first_event_med=46.3 peakRSS_med=36290.0KB cpu_at_close_med=335.0ms close_ok=30/30
+             load1 range 2.06..2.77 median 2.25
+warm         rofi    success=30/30 commit[n=30 med=681.8 p95=784.8 min=625.1 max=888.4 sd=53.4] enter_med=729.5 framecb_med=740.0 first_event_med=45.8 peakRSS_med=66820.0KB cpu_at_close_med=770.0ms close_ok=30/30
+             load1 range 2.06..2.77 median 2.25
+cold_daemon  ours    success=30/30 commit[n=30 med=61.6 p95=85.9 min=53.7 max=145.2 sd=16.8] enter_med=63.3 framecb_med=n/a first_event_med=9.4 peakRSS_med=11446.0KB cpu_at_close_med=40.0ms close_ok=30/30
+             load1 range 2.29..3.53 median 2.54
+ours daemon RSS warm block (kb): first_before= 19336 last_after= ['19212']
+ours warm 100k catalogue: commit[n=10 med=60.8 p95=69.7 min=56.7 max=69.7 sd=4.7] enter_med=62.6 peakRSS_med=11406.0KB daemonRSS=54412KB
+
+===== APP SEARCH (Test B) ours daemon IPC latency_ms (backend only) =====
+ipc  firefox          [n=30 med=1.9 p95=5.3 min=1.8 max=7.0 sd=1.2] top1=directory:'com.android.proxyhandler' expected=n/a-no-such-app-installed
+ipc  helium           [n=30 med=24.8 p95=36.4 min=22.1 max=39.3 sd=4.4] top1=application:'Helium Browser' expected=yes
+ipc  code             [n=30 med=31.1 p95=39.3 min=29.9 max=57.6 sd=5.1] top1=directory:'code_cache' expected=no
+ipc  terminal         [n=30 med=9.0 p95=10.0 min=8.5 max=10.7 sd=0.5] top1=directory:'terminals' expected=yes
+ipc  calc             [n=30 med=39.6 p95=47.4 min=37.9 max=51.7 sd=3.1] top1=directory:'calculator' expected=yes
+ipc  f                [n=30 med=1.5 p95=3.0 min=1.2 max=4.0 sd=0.6] top1=application:'Foot' expected=n/a-no-such-app-installed
+ipc  e                [n=30 med=1.6 p95=2.3 min=1.4 max=2.5 sd=0.3] top1=directory:'e0' expected=n/a-no-such-app-installed
+ipc  zzzqqqnomatch    [n=30 med=1.0 p95=2.3 min=0.9 max=3.3 sd=0.5] top1=web:'Search Google for "zzzqqqnomatch"' expected=n/a-no-such-app-installed
+
+-- ours launcher-cli elapsed_ms (backend only, fresh process; cpu_ms col = whole-process wall) --
+cli  firefox          [n=10 med=1.9 p95=2.9 min=1.9 max=3.5 sd=0.5] process_wall_med=1202.2ms top1='com.android.proxyhandler'
+cli  helium           [n=10 med=22.1 p95=28.7 min=21.7 max=31.3 sd=2.8] process_wall_med=1227.9ms top1='Helium Browser'
+cli  code             [n=10 med=35.9 p95=58.5 min=29.6 max=65.2 sd=10.9] process_wall_med=1218.8ms top1='code_cache'
+cli  terminal         [n=10 med=9.6 p95=15.1 min=8.8 max=16.2 sd=2.4] process_wall_med=1199.3ms top1='terminals'
+cli  calc             [n=10 med=44.6 p95=74.9 min=38.3 max=89.6 sd=14.9] process_wall_med=1207.3ms top1='calculator'
+cli  f                [n=10 med=1.5 p95=3.9 min=1.4 max=4.0 sd=1.0] process_wall_med=1204.7ms top1='Foot'
+cli  e                [n=10 med=1.7 p95=2.8 min=1.6 max=3.3 sd=0.5] process_wall_med=1193.5ms top1='e0'
+cli  zzzqqqnomatch    [n=10 med=1.2 p95=1.7 min=0.9 max=2.0 sd=0.3] process_wall_med=1216.3ms top1='Search Google for "zzzqqqnomatch"'
+
+===== APP SEARCH GUI preset (invocation -> first buffer commit, results in first frame) =====
+fuzzel  firefox          [n=5 med=294.7 p95=462.5 min=280.7 max=502.3 sd=84.7] 2ndcommit_med=324.0 peakRSS_med=30352.0KB cpu_med=280.0ms internal=frame rendered=39ms;apps loaded=27ms;icon themes loaded=4ms;icon paths resolved=20ms;frame rendered=26ms
+fuzzel  helium           [n=5 med=295.4 p95=323.1 min=279.2 max=329.0 sd=17.7] 2ndcommit_med=331.6 peakRSS_med=31092.0KB cpu_med=290.0ms internal=frame rendered=16ms;apps loaded=20ms;icon themes loaded=3ms;icon paths resolved=5ms;frame rendered=22ms
+fuzzel  code             [n=5 med=290.1 p95=318.2 min=273.5 max=322.4 sd=17.6] 2ndcommit_med=360.2 peakRSS_med=34016.0KB cpu_med=340.0ms internal=frame rendered=15ms;apps loaded=15ms;frame rendered=55ms;icon themes loaded=14ms;icon paths resolved=9ms;frame rendered=8ms
+fuzzel  terminal         [n=5 med=290.1 p95=309.9 min=285.1 max=313.5 sd=10.4] 2ndcommit_med=324.7 peakRSS_med=32912.0KB cpu_med=290.0ms internal=frame rendered=16ms;apps loaded=16ms;icon themes loaded=4ms;icon paths resolved=6ms;frame rendered=22ms
+fuzzel  calc             [n=5 med=292.1 p95=419.9 min=280.6 max=446.6 sd=62.0] 2ndcommit_med=352.0 peakRSS_med=33644.0KB cpu_med=320.0ms internal=frame rendered=15ms;apps loaded=15ms;icon themes loaded=5ms;icon paths resolved=6ms;frame rendered=43ms
+fuzzel  f                [n=5 med=292.1 p95=299.4 min=276.9 max=300.4 sd=8.0] 2ndcommit_med=339.2 peakRSS_med=33180.0KB cpu_med=300.0ms internal=frame rendered=16ms;apps loaded=14ms;icon themes loaded=6ms;icon paths resolved=5ms;frame rendered=28ms
+fuzzel  e                [n=5 med=290.3 p95=339.2 min=276.9 max=349.9 sd=25.8] 2ndcommit_med=338.3 peakRSS_med=33228.0KB cpu_med=300.0ms internal=frame rendered=15ms;apps loaded=15ms;icon themes loaded=5ms;icon paths resolved=5ms;frame rendered=45ms
+fuzzel  zzzqqqnomatch    [n=5 med=302.9 p95=320.8 min=285.4 max=321.4 sd=13.4] 2ndcommit_med=329.3 peakRSS_med=30280.0KB cpu_med=280.0ms internal=frame rendered=20ms;apps loaded=15ms;icon themes loaded=3ms;icon paths resolved=8ms;frame rendered=16ms
+rofi    firefox          [n=5 med=372.6 p95=404.1 min=364.1 max=408.8 sd=15.7] 2ndcommit_med=387.1 peakRSS_med=47592.0KB cpu_med=360.0ms internal=
+rofi    helium           [n=5 med=660.7 p95=731.6 min=643.3 max=743.6 sd=35.6] 2ndcommit_med=684.9 peakRSS_med=66624.0KB cpu_med=590.0ms internal=
+rofi    code             [n=5 med=381.3 p95=437.1 min=364.1 max=446.6 sd=30.4] 2ndcommit_med=393.8 peakRSS_med=52844.0KB cpu_med=410.0ms internal=
+rofi    terminal         [n=5 med=633.4 p95=647.9 min=613.2 max=648.8 sd=13.8] 2ndcommit_med=656.9 peakRSS_med=66668.0KB cpu_med=580.0ms internal=
+rofi    calc             [n=5 med=373.7 p95=392.3 min=367.0 max=394.9 sd=9.7] 2ndcommit_med=385.3 peakRSS_med=47696.0KB cpu_med=350.0ms internal=
+rofi    f                [n=5 med=686.8 p95=740.5 min=656.9 max=743.9 sd=34.3] 2ndcommit_med=724.8 peakRSS_med=68308.0KB cpu_med=850.0ms internal=
+rofi    e                [n=5 med=667.7 p95=700.5 min=644.9 max=707.9 sd=21.0] 2ndcommit_med=722.3 peakRSS_med=67084.0KB cpu_med=770.0ms internal=
+rofi    zzzqqqnomatch    [n=5 med=373.1 p95=377.4 min=367.8 max=378.0 sd=3.4] 2ndcommit_med=384.6 peakRSS_med=47804.0KB cpu_med=350.0ms internal=
+
+===== INTERACTIVE substitutes (Test D, IPC backend) =====
+{'scenario': 'ipc_rapid_supersede_21_queries', 'trial': '1', 'last_gen_wait_ms': '2.13', 'submit_to_last_results_ms': '2.6', 'generations_delivered': '266 272'}
+{'scenario': 'ipc_rapid_supersede_21_queries', 'trial': '2', 'last_gen_wait_ms': '1.52', 'submit_to_last_results_ms': '2.01', 'generations_delivered': '293'}
+{'scenario': 'ipc_rapid_supersede_21_queries', 'trial': '3', 'last_gen_wait_ms': '1.34', 'submit_to_last_results_ms': '3.01', 'generations_delivered': '314'}
+{'scenario': 'ipc_rapid_supersede_21_queries', 'trial': '4', 'last_gen_wait_ms': '1.34', 'submit_to_last_results_ms': '1.76', 'generations_delivered': '335'}
+{'scenario': 'ipc_rapid_supersede_21_queries', 'trial': '5', 'last_gen_wait_ms': '1.74', 'submit_to_last_results_ms': '3.56', 'generations_delivered': '336 356'}
+
+===== FILE SEARCH (Test C) ours daemon IPC post_scan_warm latency_ms =====
+ds=10000   common_module    [n=20 med=7.8 p95=14.3 min=7.3 max=16.9 sd=2.7] cnt_med=8.0 top1='file-004201.py'
+ds=10000   common_report    [n=20 med=12.6 p95=22.6 min=11.4 max=22.7 sd=3.2] cnt_med=8.0 top1='annual-report-2026-final-15.json'
+ds=10000   broad_file       [n=20 med=4.8 p95=6.0 min=4.7 max=6.4 sd=0.5] cnt_med=8.0 top1='file-004201.py'
+ds=10000   rare_needle      [n=20 med=0.6 p95=0.7 min=0.6 max=0.8 sd=0.1] cnt_med=3.0 top1='zzquixoticledger7734_report-5.py'
+ds=10000   absent           [n=20 med=0.6 p95=0.7 min=0.5 max=0.8 sd=0.1] cnt_med=1.0 top1='Search Google for "qqqzzznotfound99"'
+ds=50000   common_module    [n=20 med=50.1 p95=62.9 min=49.2 max=63.7 sd=4.3] cnt_med=8.0 top1='file-042001.py'
+ds=50000   common_report    [n=20 med=56.6 p95=59.9 min=56.1 max=61.9 sd=1.5] cnt_med=8.0 top1='annual-report-2026-final-15.json'
+ds=50000   broad_file       [n=20 med=15.8 p95=20.2 min=15.4 max=21.0 sd=1.7] cnt_med=8.0 top1='file-004201.py'
+ds=50000   rare_needle      [n=20 med=1.6 p95=2.4 min=1.5 max=2.4 sd=0.3] cnt_med=3.0 top1='zzquixoticledger7734_report-5.py'
+ds=50000   absent           [n=20 med=1.7 p95=2.2 min=1.6 max=2.6 sd=0.2] cnt_med=1.0 top1='Search Google for "qqqzzznotfound99"'
+ds=100000  common_module    [n=20 med=89.2 p95=97.4 min=86.0 max=100.3 sd=3.7] cnt_med=8.0 top1='file-042001.py'
+ds=100000  common_report    [n=20 med=116.3 p95=129.8 min=114.0 max=134.6 sd=5.6] cnt_med=8.0 top1='annual-report-2026-final-15.json'
+ds=100000  broad_file       [n=20 med=28.3 p95=43.9 min=27.4 max=46.5 sd=5.3] cnt_med=8.0 top1='file-004201.py'
+ds=100000  rare_needle      [n=20 med=3.0 p95=3.6 min=2.8 max=4.4 sd=0.4] cnt_med=5.0 top1='zzquixoticledger7734_report-5.py'
+ds=100000  absent           [n=20 med=3.2 p95=4.0 min=3.0 max=4.9 sd=0.4] cnt_med=1.0 top1='Search Google for "qqqzzznotfound99"'
+-- during initial scan (entries=0 phase) rare_needle --
+ds=10000 [n=5 med=0.7 p95=1.6 min=0.6 max=1.7 sd=0.4] cnt=1 top1='Search Google for "quixoticledger7734"' (file absent: catalogue still empty)
+ds=50000 [n=5 med=0.2 p95=0.2 min=0.2 max=0.2 sd=0.0] cnt=1 top1='Search Google for "quixoticledger7734"' (file absent: catalogue still empty)
+ds=100000 [n=5 med=0.2 p95=0.2 min=0.2 max=0.2 sd=0.0] cnt=1 top1='Search Google for "quixoticledger7734"' (file absent: catalogue still empty)
+-- cold restart first query + scan/generation rows --
+10000 synthetic_generation latency_ms= 412.9 count= 10000 top1=  tag= gen_ms;files=10000
+10000 daemon_scan latency_ms= 2043.0 count= 10130 top1=  tag= spawn_to_watching_ms;files_on_disk=10000
+10000 daemon_cold_restart latency_ms= 0.426 count= 1 top1= Search Google for "quixoticledger7734" tag= spawn_to_ipc_ready_ms=33;spawn_to_first_result_ms=58
+50000 synthetic_generation latency_ms= 2108.2 count= 50000 top1=  tag= gen_ms;files=50000
+50000 daemon_scan latency_ms= 3614.8 count= 50650 top1=  tag= spawn_to_watching_ms;files_on_disk=50000
+50000 daemon_cold_restart latency_ms= 3.911 count= 1 top1= Search Google for "quixoticledger7734" tag= spawn_to_ipc_ready_ms=88;spawn_to_first_result_ms=116
+100000 synthetic_generation latency_ms= 4351.0 count= 100000 top1=  tag= gen_ms;files=100000
+100000 daemon_scan latency_ms= 5189.9 count= 101300 top1=  tag= spawn_to_watching_ms;files_on_disk=100000
+100000 daemon_cold_restart latency_ms= 0.56 count= 1 top1= Search Google for "quixoticledger7734" tag= spawn_to_ipc_ready_ms=157;spawn_to_first_result_ms=182
+-- after-restart rare_needle reps (file present in results?) --
+ds=10000 reps=5 file_top1_in=5 lat[n=5 med=0.2 p95=0.3 min=0.2 max=0.3 sd=0.0]
+ds=50000 reps=5 file_top1_in=5 lat[n=5 med=1.9 p95=3.2 min=1.7 max=3.3 sd=0.7]
+ds=100000 reps=5 file_top1_in=5 lat[n=5 med=4.3 p95=7.7 min=3.2 max=8.1 sd=1.9]
+-- external (non-equivalent) --
+traversal_no_index ds=10000 [n=3 med=28.9 p95=31.1 min=28.9 max=31.3 sd=1.1]
+traversal_no_index ds=100000 [n=3 med=242.7 p95=257.9 min=240.2 max=259.6 sd=8.6]
+traversal_no_index ds=50000 [n=3 med=123.8 p95=128.9 min=122.8 max=129.5 sd=3.0]
+external_dmenu_find_list ds=10000 [n=1 med=303.2 p95=303.2 min=303.2 max=303.2 sd=0.0]
+filebrowser_native_traversal ds=10000 [n=5 med=564.9 p95=587.1 min=544.0 max=590.9 sd=16.2]
+
+===== MEMORY (Test E) =====
+ours-daemon    daemon_idle_no_gui_30s                 RSSmed=24264KB RSSmax=24264 PSSmed=20878KB CPU%1core=0.1 win=30.1s samples=60 
+ours-gui       gui_open_idle_30s                      RSSmed=11508KB RSSmax=11508 PSSmed=4957KB CPU%1core=0.1 win=30.1s samples=60 
+ours-daemon    daemon_during_gui_open_resample5s      RSSmed=24748KB RSSmax=24748 PSSmed=21358KB CPU%1core=0.399 win=5.0s samples=10 daemon sampled across GUI-open period boundary
+fuzzel         gui_open_idle_30s                      RSSmed=36348KB RSSmax=36348 PSSmed=25286KB CPU%1core=0.0 win=30.2s samples=60 
+rofi           gui_open_idle_30s                      RSSmed=66284KB RSSmax=66284 PSSmed=37644KB CPU%1core=1.057 win=30.3s samples=60 
+ours-daemon    active_ipc_search_30s                  RSSmed=24748KB RSSmax=24748 PSSmed=21362KB CPU%1core=91.976 win=30.0s samples=2384 2384 IPC queries in window (backend only, no render)
+fuzzel         active_preset_launch_loop_30s_PROXY    RSSmed=KB RSSmax= PSSmed=KB CPU%1core=66.555 win=30.3s samples=66 PROXY: repeated preset launches (no synthetic typing); children CPU only
+rofi           active_preset_launch_loop_30s_PROXY    RSSmed=KB RSSmax= PSSmed=KB CPU%1core=84.545 win=30.6s samples=33 PROXY: repeated preset launches (no synthetic typing); children CPU only
+
+===== REPEATED LAUNCH (Test F) = warm block of startup.csv =====
+ours    success=30/30 commit[n=30 med=57.9 p95=68.5 min=51.7 max=86.3 sd=6.4] peakRSS_first=11524KB peakRSS_last=11324KB
+fuzzel  success=30/30 commit[n=30 med=287.8 p95=319.2 min=269.9 max=327.8 sd=13.2] peakRSS_first=36212KB peakRSS_last=36352KB
+rofi    success=30/30 commit[n=30 med=681.8 p95=784.8 min=625.1 max=888.4 sd=53.4] peakRSS_first=65540KB peakRSS_last=67040KB
