@@ -1,7 +1,7 @@
 /*
- * launcher (UI client) entry point: thin main over the Wayland
+ * schnell (UI client) entry point: thin main over the Wayland
  * UI in src/ui/. The compositor invokes this binary (e.g. a
- * niri keybind); it shows the search surface, talks to launcherd
+ * niri keybind); it shows the search surface, talks to schnelld
  * over IPC, and exits on activation or Escape. If the daemon is
  * not running it is auto-started (sibling binary) in the
  * background while the empty UI is already on screen.
@@ -17,9 +17,9 @@
 static void usage(FILE *out)
 {
 	fprintf(out,
-		"Usage: launcher [--version|--help]\n"
+		"Usage: schnell [--version|--help]\n"
 		"  Opens the Wayland search surface and connects to\n"
-		"  launcherd over $XDG_RUNTIME_DIR/launcher.sock\n"
+		"  schnelld over $XDG_RUNTIME_DIR/launcher.sock\n"
 		"  (auto-starting it when needed).\n"
 		"Environment: LAUNCHER_SOCK, LAUNCHER_DAEMON_BIN\n");
 }
@@ -30,7 +30,7 @@ int main(int argc, char **argv)
 	int exit_code;
 
 	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-		printf("launcher %s\n", LAUNCHER_VERSION_STRING);
+		printf("schnell %s\n", LAUNCHER_VERSION_STRING);
 		return 0;
 	}
 	if (argc == 2 &&
@@ -45,11 +45,11 @@ int main(int argc, char **argv)
 
 	ui = calloc(1, sizeof(*ui));
 	if (ui == NULL) {
-		fprintf(stderr, "launcher: out of memory\n");
+		fprintf(stderr, "schnell: out of memory\n");
 		return 1;
 	}
 	if (!ui_init(ui)) {
-		fprintf(stderr, "launcher: failed to initialise "
+		fprintf(stderr, "schnell: failed to initialise "
 				"(is a Wayland compositor running?)\n");
 		ui_destroy(ui);
 		free(ui);

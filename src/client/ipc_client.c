@@ -294,7 +294,7 @@ static bool queue_frame(launcher_ipc_client *client, uint8_t type,
 	return ok;
 }
 
-/* Spawn the sibling launcherd detached (best effort). */
+/* Spawn the sibling schnelld detached (best effort). */
 static bool spawn_daemon(launcher_ipc_client *client)
 {
 	char exe_path[PATH_MAX];
@@ -303,7 +303,7 @@ static bool spawn_daemon(launcher_ipc_client *client)
 	ssize_t got;
 	char *slash;
 	pid_t pid;
-	char *argv[] = {(char *)"launcherd", NULL};
+	char *argv[] = {(char *)"schnelld", NULL};
 	bool ok = false;
 
 	(void)client;
@@ -324,7 +324,7 @@ static bool spawn_daemon(launcher_ipc_client *client)
 			return false;
 		}
 		*slash = '\0';
-		if (snprintf(daemon_path, sizeof(daemon_path), "%s/launcherd",
+		if (snprintf(daemon_path, sizeof(daemon_path), "%s/schnelld",
 			     exe_path) >= (int)sizeof(daemon_path)) {
 			return false;
 		}

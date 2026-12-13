@@ -1,6 +1,6 @@
 #!/bin/sh
-# Smoke test for launcher-cli against a temporary tree + XDG dir.
-# Usage: sh tests/cli_smoke.sh build/release/launcher-cli
+# Smoke test for schnell-cli against a temporary tree + XDG dir.
+# Usage: sh tests/cli_smoke.sh build/release/schnell-cli
 set -eu
 
 BIN=${1:?usage: cli_smoke.sh PATH_TO_LAUNCHER_CLI}

@@ -22,7 +22,7 @@ bool launcher_ipc_server_serve(launcher_daemon_service *service,
 			       _Atomic bool *stop_requested);
 
 /*
- * Split bind/serve: launcherd binds the socket first (clients
+ * Split bind/serve: schnelld binds the socket first (clients
  * connect into the backlog while the service initialises), then
  * serves on the bound listener. close_listener cleans up when
  * startup fails between the two.

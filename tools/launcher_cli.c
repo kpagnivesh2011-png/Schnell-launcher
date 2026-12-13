@@ -1,5 +1,5 @@
 /*
- * launcher-cli: interactive/non-interactive test harness for the
+ * schnell-cli: interactive/non-interactive test harness for the
  * complete launcher core (index system, applications, search
  * engine, calculator, Google fallback). Deliberately separate
  * from the core modules: it only drives their public APIs.
@@ -72,7 +72,7 @@ typedef struct {
 static void usage(FILE *out)
 {
 	fprintf(out,
-		"Usage: launcher-cli [options]\n"
+		"Usage: schnell-cli [options]\n"
 		"  --db PATH             index database (default: XDG cache)\n"
 		"  --root DIR            indexed root (repeatable; default: $HOME)\n"
 		"  --app-dir DIR         XDG data dir for applications (repeatable)\n"
@@ -227,14 +227,14 @@ static bool parse_options(int argc, char **argv, options *opts)
 			   number >= 0 && number <= 3600000) {
 			opts->scan_timeout_ms = (int)number;
 		} else {
-			fprintf(stderr, "launcher-cli: unknown or incomplete "
+			fprintf(stderr, "schnell-cli: unknown or incomplete "
 					"argument: %s\n", arg);
 			usage(stderr);
 			return false;
 		}
 	}
 	if (opts->query != NULL && opts->use_stdin) {
-		fprintf(stderr, "launcher-cli: --query and --stdin are exclusive\n");
+		fprintf(stderr, "schnell-cli: --query and --stdin are exclusive\n");
 		return false;
 	}
 	if (opts->root_count == 0) {
@@ -260,7 +260,7 @@ static bool parse_options(int argc, char **argv, options *opts)
 			free(base);
 		}
 		if (opts->db_path == NULL) {
-			fprintf(stderr, "launcher-cli: cannot determine db path\n");
+			fprintf(stderr, "schnell-cli: cannot determine db path\n");
 			return false;
 		}
 	}
@@ -406,13 +406,13 @@ static bool run_query(cli_context *ctx, const char *query)
 
 	start = launcher_time_now();
 	if (launcher_search_submit(ctx->engine, query) == 0) {
-		fprintf(stderr, "launcher-cli: submit failed\n");
+		fprintf(stderr, "schnell-cli: submit failed\n");
 		return false;
 	}
 	if (!launcher_search_wait_results(ctx->engine, ctx->results,
 					 ctx->opts.max_results, &generation,
 					 &count, ctx->opts.timeout_ms)) {
-		fprintf(stderr, "launcher-cli: timed out waiting for results\n");
+		fprintf(stderr, "schnell-cli: timed out waiting for results\n");
 		return false;
 	}
 	end = launcher_time_now();
@@ -457,7 +457,7 @@ static bool wait_for_scan(cli_context *ctx)
 		nanosleep(&ts, NULL);
 		waited_ms += 10;
 	}
-	fprintf(stderr, "launcher-cli: timed out waiting for initial scan\n");
+	fprintf(stderr, "schnell-cli: timed out waiting for initial scan\n");
 	return false;
 }
 
@@ -594,7 +594,7 @@ static int run_interactive(cli_context *ctx)
 	bool in_escape = false;
 
 	if (tcgetattr(STDIN_FILENO, &original) != 0) {
-		fprintf(stderr, "launcher-cli: stdin is not a terminal\n");
+		fprintf(stderr, "schnell-cli: stdin is not a terminal\n");
 		return 2;
 	}
 	raw = original;
@@ -760,7 +760,7 @@ int main(int argc, char **argv)
 	ctx.index_system = launcher_index_system_create(&index_config);
 	if (ctx.index_system == NULL ||
 	    !launcher_index_system_init(ctx.index_system)) {
-		fprintf(stderr, "launcher-cli: index init failed\n");
+		fprintf(stderr, "schnell-cli: index init failed\n");
 		goto cleanup;
 	}
 
@@ -776,7 +776,7 @@ int main(int argc, char **argv)
 	ctx.apps = launcher_applications_create(&app_config);
 	if (ctx.apps == NULL ||
 	    !launcher_applications_discover(ctx.apps, NULL)) {
-		fprintf(stderr, "launcher-cli: application discovery failed\n");
+		fprintf(stderr, "schnell-cli: application discovery failed\n");
 		goto cleanup;
 	}
 
@@ -787,17 +787,17 @@ int main(int argc, char **argv)
 	    !launcher_search_set_calculator_enabled(ctx.engine, true) ||
 	    !launcher_search_set_web_fallback_enabled(ctx.engine, true) ||
 	    !launcher_search_start(ctx.engine)) {
-		fprintf(stderr, "launcher-cli: engine start failed\n");
+		fprintf(stderr, "schnell-cli: engine start failed\n");
 		goto cleanup;
 	}
 	/* register the restored snapshot + applications before scanning */
 	if (!reload_candidates(&ctx)) {
-		fprintf(stderr, "launcher-cli: candidate registration failed\n");
+		fprintf(stderr, "schnell-cli: candidate registration failed\n");
 		goto cleanup;
 	}
 
 	if (!launcher_index_system_start(ctx.index_system)) {
-		fprintf(stderr, "launcher-cli: index start failed\n");
+		fprintf(stderr, "schnell-cli: index start failed\n");
 		goto cleanup;
 	}
 	if (ctx.opts.wait_for_scan && !wait_for_scan(&ctx)) {

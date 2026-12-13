@@ -1,13 +1,12 @@
 # Schnell
 
-**Schnell** (formerly LAUNCHER; the binaries are still named `launcher`
-and `launcherd`) is a fast, minimal, keyboard-first Linux launcher
+**Schnell** is a fast, minimal, keyboard-first Linux launcher
 (application and file search, calculator, web fallback) that updates
 results after every character typed.
 
 **Status:** search core complete (Milestones 0–5) plus the Milestone 6
-daemon/IPC and Milestone 7 minimal Wayland UI: `launcherd` owns the
-index/applications/engine and serves the `launcher` Wayland client
+daemon/IPC and Milestone 7 minimal Wayland UI: `schnelld` owns the
+index/applications/engine and serves the `schnell` Wayland client
 over a versioned Unix-socket IPC protocol (`include/launcher/ipc.h`).
 The UI is a single rectangle — input on top, live results beneath —
 keyboard-only, updating after every character. Google activation
@@ -143,7 +142,7 @@ restored snapshot immediately (usable before any scan);
 `start()` runs one coordinator thread that registers watches,
 background-rescans (upserting missing entries, deleting stale rows
 unless a root failed), drains queued events, then loops on watcher
-polls republishing the snapshot after each batch — so the launcher
+polls republishing the snapshot after each batch — so Schnell
 never waits for a complete scan. `stop()`/`destroy()` shut down
 gracefully (an in-flight scan finishes first). Status reporting
 includes state, scan stats/duration and entries/sec, watch count,
@@ -210,7 +209,7 @@ Helium flow under "Daemon and IPC" above. Covered by
 
 ## Daemon and IPC (`src/daemon/`, `src/common/ipc_frame.c`, `src/client/ipc_client.c`)
 
-`launcherd` is the long-lived per-user service (plan §5.1): it owns
+`schnelld` is the long-lived per-user service (plan §5.1): it owns
 the index system, application catalogue and search engine (calculator
 and Google fallback enabled, 8 results), registers candidates and
 reloads them whenever the index snapshot generation changes (same
@@ -242,9 +241,9 @@ string, and nothing is opened while typing. Covered by
 script, fake `xdg-open`/`helium-browser` on PATH, socket-permission
 and malformed-frame checks, stale-generation rejection).
 
-## Wayland UI (`launcher`, `src/client/`, `src/ui/`)
+## Wayland UI (`schnell`, `src/client/`, `src/ui/`)
 
-`launcher` is a short-lived native Wayland client (C17,
+`schnell` is a short-lived native Wayland client (C17,
 wayland-client, `zwlr-layer-shell-unstable-v1` on the **overlay**
 layer so it stays above fullscreen windows on niri, xkbcommon,
 Cairo over double-buffered `wl_shm`, FreeType+fontconfig via
@@ -285,49 +284,49 @@ configure events.
 ### Running it
 
 ```sh
-make                                   # builds launcherd, launcher-cli and launcher (GUI when Wayland deps are present)
-./build/release/launcher               # opens the search surface (auto-starts launcherd if needed)
+make                                   # builds schnelld, schnell-cli and schnell (GUI when Wayland deps are present)
+./build/release/schnell               # opens the search surface (auto-starts schnelld if needed)
 ```
 
 Bind it to a key in your compositor. For niri (`~/.config/niri/config.kdl`):
 
 ```kdl
 binds {
-    Alt+A hotkey-overlay-title="Launcher" { spawn "launcher"; }
+    Alt+A hotkey-overlay-title="Schnell" { spawn "schnell"; }
 }
 ```
 
 The daemon auto-starts on demand: when the socket is missing or
-refused, the client spawns the sibling `launcherd` next to its own
+refused, the client spawns the sibling `schnelld` next to its own
 executable (`/proc/self/exe` directory, or `$LAUNCHER_DAEMON_BIN`)
 detached and retries for a few seconds while the empty UI is
 already on screen. Alternatively run it as a user service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp packaging/systemd/launcherd.service ~/.config/systemd/user/
-systemctl --user enable --now launcherd
+cp packaging/systemd/schnelld.service ~/.config/systemd/user/
+systemctl --user enable --now schnelld
 ```
 
 Environment variables: `LAUNCHER_SOCK` (IPC socket path, both
 sides), `LAUNCHER_DAEMON_BIN` (client auto-start override),
 `LAUNCHER_DB` / `LAUNCHER_ROOT` (daemon database/index root,
-inherited by an auto-started daemon). `launcherd` also accepts
+inherited by an auto-started daemon). `schnelld` also accepts
 `--db`, `--root`, `--app-dir`, `--socket` flags.
 
 ## CLI test interface (`tools/launcher_cli.c`)
 
-`launcher-cli` wires the whole core together without the GUI:
+`schnell-cli` wires the whole core together without the GUI:
 index system (restored snapshot immediately, background scan,
 watching), application discovery/registration, and the search
 engine with calculator + Google fallback enabled.
 
 ```sh
 make cli
-./build/release/launcher-cli --wait-for-scan --query firefox
-printf '2+2\n?hello\n' | ./build/release/launcher-cli --stdin \
+./build/release/schnell-cli --wait-for-scan --query firefox
+printf '2+2\n?hello\n' | ./build/release/schnell-cli --stdin \
     --db /tmp/index.sqlite --root ~/src --app-dir ~/.local/share
-./build/release/launcher-cli            # interactive terminal UI
+./build/release/schnell-cli            # interactive terminal UI
 ```
 
 Queries update after every character (no Enter needed); each query
@@ -387,7 +386,7 @@ and are NULL/repeat-safe. Every utility is covered by a test suite in
 - GNU Make
 - SQLite 3 (core/daemon/CLI)
 
-For the `launcher` GUI binary additionally: wayland-client, cairo,
+For the `schnell` GUI binary additionally: wayland-client, cairo,
 xkbcommon, freetype2, fontconfig, pixman-1, wayland-protocols and
 `wayland-scanner` (all probed via pkg-config; when they are missing
 `make` still builds the daemon, CLI and tests and prints a skip
@@ -399,12 +398,12 @@ layer-shell protocol XML is vendored under `protocols/`.
 
 | Command | Effect |
 | --- | --- |
-| `make` | Build `launcherd`, `launcher-cli` and (when Wayland deps are present) `launcher` (release mode: `build/release/`) |
+| `make` | Build `schnelld`, `schnell-cli` and (when Wayland deps are present) `schnell` (release mode: `build/release/`) |
 | `make debug` | Build with `-O0 -g` into `build/debug/` |
 | `make release` | Build optimized (`-O2 -DNDEBUG`) into `build/release/` |
-| `make ui` | Build just the `launcher` GUI binary |
+| `make ui` | Build just the `schnell` GUI binary |
 | `make test` | Build and run the unit tests (incl. `test_ipc`) |
-| `make cli` | Build `launcher-cli` (also built by plain `make`) |
+| `make cli` | Build `schnell-cli` (also built by plain `make`) |
 | `make cli-test` | Smoke-test the CLI against a temporary tree |
 | `make clean` | Remove all build output (`build/`) |
 
@@ -419,8 +418,8 @@ make MODE=debug CFLAGS="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wcon
 ```
 
 ```sh
-./build/release/launcherd --help     # daemon options
-./build/release/launcher --help      # GUI client (opens the search surface with no arguments)
+./build/release/schnelld --help     # daemon options
+./build/release/schnell --help      # GUI client (opens the search surface with no arguments)
 ```
 
 Debug and release builds use separate directories, so switching modes does
@@ -453,7 +452,7 @@ src/calculator/     lexer.c, parser.c (bounded recursive descent),
                     format.c (%.15g result formatting)
 src/web/            google_url.c (percent-encoded URL building,
                     explicit-`?` detection, xdg-open spawning)
-src/daemon/         launcherd: main.c (entry/options), service.c
+src/daemon/         schnelld: main.c (entry/options), service.c
                     (index+apps+engine wiring, activation dispatch),
                     ipc_server.c (socket accept/serve loop)
 src/client/         launcher GUI entry point (main.c) and the
@@ -468,7 +467,7 @@ protocols/          vendored wlr-layer-shell-unstable-v1.xml
 vendor/fzy/         vendored fzy scoring code (MIT)
 tests/              unit tests, run via `make test` (incl. test_ipc.c)
 assets/             static assets
-packaging/systemd/  launcherd.service user-service file
+packaging/systemd/  schnelld.service user-service file
 ```
 
 Empty directories carry a `.gitkeep` and gain real code only in the

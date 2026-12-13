@@ -75,7 +75,7 @@ bool ui_layer_create_surface(launcher_ui *ui)
 	}
 	layer = zwlr_layer_shell_v1_get_layer_surface(
 		ui->layer_shell, ui->surface, chosen_output_object(ui),
-		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "launcher");
+		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "schnell");
 	if (layer == NULL) {
 		LAUNCHER_LOG_ERROR("ui: cannot create layer surface");
 		wl_surface_destroy(ui->surface);

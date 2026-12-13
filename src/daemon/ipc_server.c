@@ -522,7 +522,7 @@ static void serve_client(launcher_daemon_service *service, int fd,
 }
 
 /* Bind + listen (no serving yet). Splitting this from the serve
- * loop lets launcherd bind its socket BEFORE the (potentially
+ * loop lets schnelld bind its socket BEFORE the (potentially
  * slow) service/catalogue initialisation: clients can connect
  * into the listen backlog immediately and their HELLO is
  * answered as soon as the service is ready, instead of the GUI

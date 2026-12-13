@@ -1,10 +1,10 @@
 [Unit]
-Description=LAUNCHER daemon (index, applications, search over IPC)
+Description=Schnell daemon (index, applications, search over IPC)
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=launcherd
+ExecStart=schnelld
 Restart=on-failure
 # The daemon binds $XDG_RUNTIME_DIR/launcher.sock (mode 0700) itself
 # and creates the index database under the XDG cache directory.

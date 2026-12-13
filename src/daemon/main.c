@@ -1,10 +1,10 @@
 /*
- * launcherd entry point (plan §5.1, Milestone 6): owns the index,
+ * schnelld entry point (plan §5.1, Milestone 6): owns the index,
  * application catalogue and search engine, and serves the UI
  * client over the local Unix socket. Does not connect to the
  * display server and makes no network requests.
  *
- * Usage: launcherd [--version|--help] [--db PATH] [--root DIR ...]
+ * Usage: schnelld [--version|--help] [--db PATH] [--root DIR ...]
  *                   [--socket PATH] [--app-dir DIR ...]
  * Environment overrides: LAUNCHER_SOCK (socket path),
  * LAUNCHER_DB (database path), LAUNCHER_ROOT (indexed root).
@@ -36,7 +36,7 @@ static void on_signal(int signo)
 static void usage(FILE *out)
 {
 	fprintf(out,
-		"Usage: launcherd [--version|--help] [options]\n"
+		"Usage: schnelld [--version|--help] [options]\n"
 		"  --db PATH        index database (default: XDG cache)\n"
 		"  --root DIR       indexed root (repeatable; default: $HOME)\n"
 		"  --app-dir DIR    XDG data dir for applications (repeatable)\n"
@@ -102,7 +102,7 @@ static bool parse_options(int argc, char **argv, daemon_options *opts)
 		const char *arg = argv[i];
 
 		if (strcmp(arg, "--version") == 0) {
-			printf("launcherd %s\n", LAUNCHER_VERSION_STRING);
+			printf("schnelld %s\n", LAUNCHER_VERSION_STRING);
 			exit(0);
 		} else if (strcmp(arg, "--help") == 0 ||
 			   strcmp(arg, "-h") == 0) {
@@ -131,7 +131,7 @@ static bool parse_options(int argc, char **argv, daemon_options *opts)
 				return false;
 			}
 		} else {
-			fprintf(stderr, "launcherd: unknown or incomplete "
+			fprintf(stderr, "schnelld: unknown or incomplete "
 					"argument: %s\n", arg);
 			usage(stderr);
 			return false;
@@ -186,13 +186,13 @@ int main(int argc, char **argv)
 					    sizeof(default_socket))) {
 		socket_path = default_socket;
 	} else {
-		fprintf(stderr, "launcherd: cannot determine socket path\n");
+		fprintf(stderr, "schnelld: cannot determine socket path\n");
 		options_free(&opts);
 		return 1;
 	}
 	listener = -1;
 	if (!launcher_ipc_server_listen(socket_path, &listener)) {
-		fprintf(stderr, "launcherd: cannot bind %s\n", socket_path);
+		fprintf(stderr, "schnelld: cannot bind %s\n", socket_path);
 		options_free(&opts);
 		return 1;
 	}
@@ -210,7 +210,7 @@ int main(int argc, char **argv)
 	}
 	service = launcher_daemon_service_create(&config);
 	if (service == NULL) {
-		fprintf(stderr, "launcherd: startup failed\n");
+		fprintf(stderr, "schnelld: startup failed\n");
 		launcher_ipc_server_close_listener(listener, socket_path);
 		options_free(&opts);
 		return 1;

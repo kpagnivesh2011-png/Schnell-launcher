@@ -259,7 +259,7 @@ uint32_t launcher_ipc_client_server_max_results(
 /*
  * One non-blocking connection attempt (unix-domain connect is
  * effectively immediate). On ENOENT/ECONNREFUSED with auto_spawn,
- * the sibling `launcherd` next to this executable (or
+ * the sibling `schnelld` next to this executable (or
  * $LAUNCHER_DAEMON_BIN) is spawned detached at most once per client
  * and the caller should retry. On success HELLO is queued.
  * True when connected (HELLO may still be in flight).

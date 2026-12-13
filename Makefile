@@ -42,7 +42,7 @@ UI_SOURCES := src/ui/wayland.c src/ui/layer_shell.c src/ui/keyboard.c \
 	src/ui/input.c src/ui/render.c
 UI_OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(UI_SOURCES)) \
 	$(BUILD_DIR)/client/main.o
-UI_BIN := $(BUILD_DIR)/launcher
+UI_BIN := $(BUILD_DIR)/schnell
 
 # Wayland UI dependencies are probed with pkg-config: when they are
 # missing `make` still builds the daemon/CLI/tests and prints a
@@ -81,7 +81,7 @@ CALCULATOR_OBJECTS := $(BUILD_DIR)/calculator/lexer.o \
 	$(BUILD_DIR)/calculator/parser.o $(BUILD_DIR)/calculator/format.o
 WEB_OBJECTS := $(BUILD_DIR)/web/google_url.o
 
-BIN := $(BUILD_DIR)/launcherd
+BIN := $(BUILD_DIR)/schnelld
 CORE_OBJECTS := $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) \
 	$(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) \
 	$(WEB_OBJECTS)
@@ -100,7 +100,7 @@ TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 .PHONY: all debug release test clean cli cli-test ui
 .DELETE_ON_ERROR:
 
-CLI_BIN := $(BUILD_DIR)/launcher-cli
+CLI_BIN := $(BUILD_DIR)/schnell-cli
 CLI_OBJECTS := $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) \
 	$(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) \
 	$(WEB_OBJECTS)
@@ -117,7 +117,7 @@ ui: $(UI_BIN)
 
 $(CLI_BIN): tools/launcher_cli.c $(CLI_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tools/launcher_cli.c $(CLI_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/launcher-cli.d -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) tools/launcher_cli.c $(CLI_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/schnell-cli.d -o $@ $(LDLIBS)
 
 cli: $(CLI_BIN)
 
@@ -193,7 +193,7 @@ release:
 clean:
 	rm -rf build
 
--include $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/launcher-cli.d \
+-include $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/schnell-cli.d \
 	$(CORE_OBJECTS:.o=.d) $(DAEMON_OBJECTS:.o=.d) $(IPC_CLIENT_OBJECT:.o=.d) \
 	$(UI_OBJECTS:.o=.d) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.d \
 	$(PROTO_DIR)/xdg-shell-protocol.d
