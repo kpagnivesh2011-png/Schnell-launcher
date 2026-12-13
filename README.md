@@ -21,6 +21,13 @@ results that update after every character you type. For people who disliked fuzz
 > a minimal Wayland UI are complete. The UI is keyboard-only, with no icons
 > and no settings screen.
 
+## Screenshots
+
+![Schnell searching for "t3" — files, directories and the T3 Code application in one list, with matched text highlighted](assets/schnell.png)
+
+Searching for `t3`: directories, files and the T3 Code app in a
+single live list, with the matched characters highlighted.
+
 ## Compatibility
 
 - Linux, **Wayland only**.
