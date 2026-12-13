@@ -2,7 +2,7 @@
 
 **A fast, minimal, keyboard-first launcher for Linux/Wayland.** Search
 applications and indexed files, calculate, or fall back to the web — with
-results that update after every character you type.
+results that update after every character you type. For people who disliked fuzzel and rofi for different reasons and just wanted a launcher.
 
 <!-- TODO: add a screenshot or short GIF here, e.g. ![Schnell](assets/screenshot.png) -->
 
