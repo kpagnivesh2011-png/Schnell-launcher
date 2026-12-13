@@ -24,7 +24,8 @@ CPPFLAGS += -I$(CPPDIR) -Ivendor -D_POSIX_C_SOURCE=200809L
 # Strict warnings, treated as errors (plan §4.1). Keep this list to flags
 # understood by both GCC and Clang.
 WARNFLAGS := -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion
-CFLAGS := -std=c17 $(WARNFLAGS) $(OPTFLAGS)
+CFLAGS := -std=c17 $(WARNFLAGS) -pthread $(OPTFLAGS)
+LDLIBS := -lm -lsqlite3
 
 SOURCES := $(shell find src -name '*.c' | sort)
 OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
@@ -43,11 +44,16 @@ VENDOR_OBJECTS := $(patsubst vendor/%.c,$(BUILD_DIR)/vendor/%.o,$(VENDOR_SOURCES
 VENDOR_DEPS := $(VENDOR_OBJECTS:.o=.d)
 VENDOR_CFLAGS := -std=c17 -Wall -Wextra -Werror $(OPTFLAGS)
 MATCHER_OBJECTS := $(BUILD_DIR)/search/matcher_fzy.o $(VENDOR_OBJECTS)
+ENGINE_OBJECTS := $(BUILD_DIR)/search/engine.o $(BUILD_DIR)/search/ranking.o
+INDEXER_OBJECTS := $(BUILD_DIR)/indexer/scanner.o $(BUILD_DIR)/indexer/ignore.o \
+	$(BUILD_DIR)/indexer/database.o $(BUILD_DIR)/indexer/watcher.o \
+	$(BUILD_DIR)/indexer/index_system.o
 
 BIN := $(BUILD_DIR)/launcherd
 
 TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
-	test_string_util test_logging test_time test_matcher
+	test_string_util test_logging test_time test_matcher test_search \
+	test_ranking test_indexer test_database test_watcher test_index_system
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 
@@ -57,7 +63,7 @@ TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 all: $(BIN)
 
 $(BIN): $(OBJECTS) $(VENDOR_OBJECTS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(OBJECTS) $(VENDOR_OBJECTS) -o $@
+	$(CC) $(CFLAGS) $(OBJECTS) $(VENDOR_OBJECTS) -o $@ $(LDLIBS)
 
 $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 	mkdir -p $(dir $@)
@@ -67,15 +73,20 @@ $(BUILD_DIR)/vendor/%.o: vendor/%.c | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(VENDOR_CFLAGS) -MMD -MP -MF $(@:%.o=%.d) -c $< -o $@
 
-$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
+$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
 
 BENCH_BIN := $(BUILD_DIR)/bench_search
+BENCH_INDEX_BIN := $(BUILD_DIR)/bench_index
 
-$(BENCH_BIN): bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
+$(BENCH_BIN): bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/bench_search.d -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) bench/bench_search.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/bench_search.d -o $@ $(LDLIBS)
+
+$(BENCH_INDEX_BIN): bench/bench_index.c $(COMMON_OBJECTS) $(INDEXER_OBJECTS) | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) bench/bench_index.c $(COMMON_OBJECTS) $(INDEXER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/bench_index.d -o $@ $(LDLIBS)
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -89,10 +100,11 @@ debug:
 release:
 	$(MAKE) MODE=release all
 
-bench: $(BENCH_BIN)
+bench: $(BENCH_BIN) $(BENCH_INDEX_BIN)
 	./$(BENCH_BIN)
+	./$(BENCH_INDEX_BIN)
 
 clean:
 	rm -rf build
 
--include $(DEPS) $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/bench_search.d
+-include $(DEPS) $(TEST_DEPS) $(VENDOR_DEPS) $(BUILD_DIR)/bench_search.d $(BUILD_DIR)/bench_index.d

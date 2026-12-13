@@ -1,0 +1,106 @@
+#ifndef LAUNCHER_INDEX_SYSTEM_H
+#define LAUNCHER_INDEX_SYSTEM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "launcher/common.h"
+#include "launcher/indexer.h"
+
+/*
+ * Persistent indexing subsystem (plan §5.2, §7.4): coordinates the
+ * scanner, SQLite database and inotify watcher behind one lifecycle.
+ *
+ *   create -> init -> start -> stop -> destroy
+ *
+ * init() opens the database (creating/migrating/recovering it per
+ * launcher/database.h) and synchronously loads the existing index
+ * into the published snapshot, so a restored index is immediately
+ * available via launcher_index_system_snapshot() — before any scan.
+ *
+ * start() spawns one coordinator thread that (1) registers inotify
+ * watches, (2) in the background rescans the configured roots,
+ * upserts missing/changed entries, deletes stale rows, republishes
+ * the snapshot, and drains events queued during the scan, then
+ * (3) loops on watcher polling, republishing the snapshot after
+ * every applied batch. The launcher never waits for the complete
+ * scan to become usable: earlier snapshots serve until the refresh
+ * lands. stop() signals and joins the coordinator (an in-flight
+ * scan finishes first — the scanner has no cancel knob yet);
+ * destroy implies stop.
+ *
+ * Only the coordinator thread touches the database and watcher
+ * after init; snapshot/status are safe to call from other threads.
+ */
+typedef struct launcher_index_system launcher_index_system;
+
+typedef enum {
+	LAUNCHER_INDEX_SYSTEM_STOPPED = 0,
+	LAUNCHER_INDEX_SYSTEM_READY, /* init done, not started */
+	LAUNCHER_INDEX_SYSTEM_SCANNING,
+	LAUNCHER_INDEX_SYSTEM_WATCHING,
+	LAUNCHER_INDEX_SYSTEM_ERROR
+} launcher_index_system_state;
+
+typedef struct {
+	const char *db_path;	 /* required; parent dir must exist */
+	launcher_scan_config scan; /* roots, excludes, hidden/ignore policy */
+	bool refresh_on_start;	 /* background rescan on start (default on) */
+} launcher_index_system_config;
+
+typedef struct {
+	launcher_index_system_state state;
+	bool initialized;
+	bool restored_existing_index; /* init found rows in the DB */
+	bool scan_completed;	    /* a background scan has finished */
+	bool scan_in_progress;
+	size_t indexed_entries; /* entries in the published snapshot */
+	size_t snapshot_entries;
+	uint64_t snapshot_generation; /* increments per published snapshot */
+	size_t watches_active;
+	int schema_version;
+	bool recovered_corruption;
+	launcher_scan_stats last_scan;
+	int64_t scan_duration_ns;	   /* last background scan, if any */
+	double scan_entries_per_second; /* derived; 0 when unknown */
+	/* Resource consumption (measured live by get_status): */
+	uint64_t process_rss_bytes;
+	double process_cpu_seconds;
+	uint64_t database_bytes; /* db + WAL + SHM file sizes */
+	size_t errors;
+} launcher_index_system_status;
+
+/* Deep-copies db_path and the scan roots/excludes. */
+launcher_index_system *launcher_index_system_create(
+	const launcher_index_system_config *config);
+
+/*
+ * Open the database and publish the restored index snapshot.
+ * Returns false on DB failure. Safe to call once.
+ */
+bool launcher_index_system_init(launcher_index_system *system);
+
+/* Spawn the coordinator thread (watches + background scan + watch
+ * loop). False if not initialised or already running. */
+bool launcher_index_system_start(launcher_index_system *system);
+
+/* Signal + join the coordinator. Idempotent. */
+void launcher_index_system_stop(launcher_index_system *system);
+
+/* Stop, then free watcher, database, snapshot and config copies. */
+void launcher_index_system_destroy(launcher_index_system *system);
+
+/*
+ * Deep-copy the currently published entries (owned by caller;
+ * release with launcher_scan_results_free). Available immediately
+ * after init, refreshed after scans and applied event batches.
+ */
+bool launcher_index_system_snapshot(launcher_index_system *system,
+				    launcher_array *out_entries);
+
+/* Point-in-time status incl. live resource measurements. */
+bool launcher_index_system_get_status(launcher_index_system *system,
+				      launcher_index_system_status *out_status);
+
+#endif /* LAUNCHER_INDEX_SYSTEM_H */

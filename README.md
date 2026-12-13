@@ -3,11 +3,11 @@
 A fast, minimal, keyboard-first Linux launcher (application and file search,
 calculator, web fallback) that updates results after every character typed.
 
-**Status:** build skeleton, foundational C utilities, and the fzy fuzzy
-matcher foundation (see `LAUNCHER_PLAN.md` Milestones 0–1, matcher only).
-No complete search pipeline yet — search engine/query/ranking, file
-indexer, applications, calculator, IPC and UI arrive in later milestones
-behind the directory layout below.
+**Status:** build skeleton, foundational C utilities, fzy matcher, the
+asynchronous live-search engine with unified ranking, and the
+persistent indexing subsystem (scanner + SQLite + inotify watcher,
+see `LAUNCHER_PLAN.md` Milestones 0–3). Applications, calculator, web
+fallback, IPC and UI arrive in later milestones.
 
 ## Fuzzy matcher (`src/search/matcher_fzy.c`)
 
@@ -26,6 +26,120 @@ Empty queries match everything with score 0; candidates over 1024 bytes
 still match at the lowest score (upstream limit). `make bench` runs the
 deterministic synthetic benchmark (1k/10k/50k/100k candidates, fixed
 seed/query set, median/p95/max per query).
+
+## Asynchronous search engine (`src/search/engine.c`)
+
+`launcher/search.h` implements the live-search core (plan §3.1/§4.7):
+providers register candidate collections (copied once at registration);
+the caller submits a new query on every keystroke and polls/waits for
+results — no Enter, and searching never blocks the caller. A single
+long-lived worker thread scans candidates (no thread per keystroke);
+the pending slot has depth one, newer queries supersede unstarted ones,
+running scans cancel cooperatively when their generation goes stale,
+and results publish only if still latest, so stale results can never
+overwrite newer ones. Steady-state submit/scan/collect allocate
+nothing (reused buffers, published results copied into the caller's
+array). Empty queries publish an empty result list. Covered by
+`tests/test_search.c`, including rapid-fire superseding over
+100,000 candidates; `make bench` also reports submit→results engine
+latency at 100k.
+
+## Filesystem scanner (`src/indexer/scanner.c`)
+
+`launcher/indexer.h` scans configured roots with metadata-only
+traversal (`openat`/`fstatat`/`readdir`; indexed file contents are
+never read — only `.gitignore`/`.ignore` control files are). Results
+are path-sorted entries (kind, hidden flag, size, mtime, device/inode).
+Policies: hidden entries included unless disabled; noisy directories
+(`.git`, `.cache`, `node_modules`, `build`, …) excluded by default;
+configured exclude patterns (basename or root-relative) win over
+ignore-file negations; `.gitignore`/`.ignore` support negation,
+directory-only and anchored patterns, `*`/`?`/`[...]`/`**` (deeper
+files win, `.ignore` after `.gitignore` at the same depth);
+directory symlinks are indexed but not followed unless
+`follow_symlinked_dirs` is set, with ancestor-loop detection either
+way. Permission/disappearing-entry errors are counted in stats, never
+fatal. Scanning runs 1–64 parallel directory workers over a shared
+task queue and reports progress by callback; `launcher_indexer_*`
+wraps it in one background thread with polling and cancellation so
+the UI never blocks. Covered by `tests/test_indexer.c` (temporary
+trees); `make bench` also runs `bench_index` over a synthetic
+10,000-file tree (sequential vs 4 workers).
+
+## Persistent index database (`src/indexer/database.c`)
+
+`launcher/database.h` is the only SQLite-facing module (search logic
+never sees SQL). Schema v1 (`PRAGMA user_version`): `files(id,
+path UNIQUE, basename, parent_path, extension, kind, size_bytes,
+mtime_ns, device_id, inode_number, indexed_at)` with indexes on
+basename/parent/kind. All operations use prepared statements inside
+batched transactions (`BEGIN IMMEDIATE … COMMIT`, rollback on any
+failure, pre-validated batches are atomic), WAL + `synchronous=NORMAL`,
+and an internal mutex. Open creates/migrates to v1, refuses newer
+versions untouched, and recovers from corruption by renaming the bad
+file to `<path>.corrupt` and starting fresh (flagged via
+`launcher_database_recovered_corruption()`; index is rebuildable
+cache data, plan §7.1). Scanner results upsert via
+`launcher_database_upsert_entries()` (deriving parent/extension),
+with path-ordered listing and `integrity_check` support. Call it
+from the indexing worker, never the UI thread. Covered by
+`tests/test_database.c`, including close/reopen persistence and
+garbage-corruption recovery.
+
+## Incremental updates (`src/indexer/watcher.c`)
+
+`launcher/watcher.h` watches indexed directories with inotify and
+applies events to SQLite in batches — ordinary changes never rebuild
+the index: events are drained and coalesced (last action per path
+wins, rename pairs matched by cookie), renames move the row/subtree
+in one transaction and rewrite watch paths, directory deletions
+remove the subtree, and created/moved-in directories are indexed
+recursively and watch-registered (closing the populate race). The
+watcher applies the scanner's hidden/ignore/exclude policy and never
+indexes the database's own files. `IN_Q_OVERFLOW` triggers a
+reconciliation rescan (upsert what exists, delete what vanished,
+rebuild watches), also available explicitly. Drive it synchronously
+via `launcher_watcher_poll()` from the indexer worker or with
+`launcher_watcher_start()` (one event-loop thread, graceful stop).
+Covered by `tests/test_watcher.c` over temporary trees, including a
+>16k-event overflow churn and a live search-engine-from-database
+check.
+
+## Index system (`src/indexer/index_system.c`)
+
+`launcher/index_system.h` coordinates scanner, database and watcher
+behind one lifecycle. `init()` opens the DB and publishes the
+restored snapshot immediately (usable before any scan);
+`start()` runs one coordinator thread that registers watches,
+background-rescans (upserting missing entries, deleting stale rows
+unless a root failed), drains queued events, then loops on watcher
+polls republishing the snapshot after each batch — so the launcher
+never waits for a complete scan. `stop()`/`destroy()` shut down
+gracefully (an in-flight scan finishes first). Status reporting
+includes state, scan stats/duration and entries/sec, watch count,
+schema/recovery flags, live process RSS/CPU, and database file
+sizes. Covered by `tests/test_index_system.c`, including restart
+persistence and searchable incremental changes.
+
+### Unified ranking (`src/search/ranking.c`)
+
+Applications, files/directories, calculator and web candidates share
+one result list (`launcher/result.h`: id, type, text/title/subtitle,
+fzy score, tier, relevance/usage scores, generation). Ordering is
+deterministic (plan §6.2/§3.7): web results always follow local ones;
+then tier (exact > prefix > subsequence over the best of
+title/basename/full text, so name matches beat path-only matches);
+then relevance (capped fzy quality + prefix/name/type bonuses from
+internally configurable `launcher_ranking_weights`, defaults in
+`config.h`); then a capped usage score (recency decay + diminishing
+frequency, max `LAUNCHER_RANK_MAX_USAGE_BOOST`) that can only break
+near-ties — it never crosses a tier; then raw fzy score and
+registration sequence. Duplicates (same type and case-insensitive
+text/title/subtitle) collapse to the best-ranked copy. Calculator
+results get the largest type bonus within their tier; turning all
+type bonuses off makes registration order decide instead. Dedicated
+coverage in `tests/test_ranking.c`; the bounded top-K size is
+configurable via `launcher_search_create(max_results)`.
 
 ## Foundational utilities (`src/common/`)
 
@@ -90,8 +204,13 @@ include/launcher/   public headers (config.h constants; common/memory/array/
                     matcher.h for the fzy-backed matcher)
 src/common/         foundational utilities: memory.c, array.c, strbuf.c,
                     string_util.c, logging.c, time_util.c
-src/search/         matcher_fzy.c (fzy wrapper); engine/query/ranking later
-src/indexer/        file scanner, SQLite database, in-memory catalogue, watcher
+src/search/         matcher_fzy.c (fzy wrapper), engine.c (async worker,
+                    generation/cancellation, top-K), ranking.c (weights,
+                    bounded usage score)
+src/indexer/        scanner.c (traversal, parallel workers, async job),
+                    ignore.c (.gitignore/.ignore rules), database.c
+                    (SQLite storage), watcher.c (inotify updates),
+                    index_system.c (coordinated lifecycle)
 src/applications/   desktop-entry discovery/parsing and safe launching
 src/calculator/     arithmetic parser and formatting
 src/web/            Google fallback URL construction
@@ -100,7 +219,8 @@ src/client/         launcher UI client (after the core)
 src/ui/             Wayland UI (after the core)
 vendor/fzy/         vendored fzy scoring code (MIT; see THIRD_PARTY_NOTICES.md)
 tests/              unit tests, run via `make test`
-bench/              bench_search.c: synthetic matcher benchmark (`make bench`)
+bench/              bench_search.c: synthetic matcher/engine benchmark;
+                    bench_index.c: scanner benchmark (`make bench` runs both)
 packaging/systemd/  launcherd service file (added with the daemon)
 ```
 

@@ -22,4 +22,27 @@
  */
 #define LAUNCHER_DEFAULT_VISIBLE_RESULTS 8
 
+/*
+ * Ranking weights (plan §6.2/§3.7). These are internal starting
+ * weights, not user settings: §6.2 says to build a test corpus and
+ * adjust from real use. Exact/prefix tiers and the web-last rule are
+ * lexicographic (see launcher/search.h), so no weight below can let
+ * a weak match outrank a stronger tier. The usage boost is capped
+ * well below one relevance point for the same reason (§3.7).
+ */
+#define LAUNCHER_RANK_PREFIX_BONUS 5.0
+#define LAUNCHER_RANK_NAME_BONUS 2.0 /* title/basename beat path-only */
+#define LAUNCHER_RANK_TYPE_BONUS_APPLICATION 1.0
+#define LAUNCHER_RANK_TYPE_BONUS_FILE 0.5
+#define LAUNCHER_RANK_TYPE_BONUS_DIRECTORY 0.6
+#define LAUNCHER_RANK_TYPE_BONUS_CALCULATOR 1.5
+#define LAUNCHER_RANK_TYPE_BONUS_WEB 0.0 /* web is grouped last anyway */
+#define LAUNCHER_RANK_MAX_USAGE_BOOST 0.25
+#define LAUNCHER_RANK_RECENCY_HALF_LIFE_SECONDS 604800 /* 7 days */
+
+/* Finite score substituted for an exact-field fzy score (+infinity)
+ * when composing relevance, so bonuses stay additive. */
+#define LAUNCHER_RANK_EXACT_QUALITY 20.0
+#define LAUNCHER_RANK_QUALITY_CAP 20.0
+
 #endif /* LAUNCHER_CONFIG_H */

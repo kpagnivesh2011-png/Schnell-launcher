@@ -1,0 +1,683 @@
+/*
+ * Persistent indexing subsystem coordinator. See
+ * launcher/index_system.h for the lifecycle contract.
+ */
+
+#include "launcher/index_system.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "launcher/database.h"
+#include "launcher/memory.h"
+#include "launcher/time_util.h"
+#include "launcher/watcher.h"
+
+struct launcher_index_system {
+	char *db_path; /* owned */
+	launcher_scan_config scan_config; /* owned roots/excludes */
+	bool refresh_on_start;
+	launcher_scan_progress_callback user_progress;
+	void *user_context;
+
+	launcher_database *db;
+	launcher_watcher *watcher;
+	bool initialized;
+
+	pthread_mutex_t mutex; /* published, last_scan, flags below */
+	bool mutex_ready;
+	launcher_array published; /* of launcher_index_entry */
+	uint64_t snapshot_generation;
+	bool restored_existing_index;
+	bool scan_completed;
+	launcher_scan_stats last_scan;
+	int64_t scan_duration_ns;
+
+	pthread_t worker;
+	bool worker_started; /* owned by start/stop caller */
+	_Atomic bool stop_requested;
+	_Atomic int state;
+	_Atomic size_t errors;
+	_Atomic size_t p_scanned;
+	_Atomic bool scan_in_progress;
+};
+
+/* ---------------- small helpers ---------------- */
+
+static char **dup_string_array(const char **strings, size_t count)
+{
+	char **copy;
+	size_t i;
+
+	if (count == 0) {
+		return NULL;
+	}
+	copy = calloc(count, sizeof(*copy));
+	if (copy == NULL) {
+		return NULL;
+	}
+	for (i = 0; i < count; i++) {
+		copy[i] = launcher_strdup(strings[i]);
+		if (copy[i] == NULL) {
+			while (i > 0) {
+				free(copy[--i]);
+			}
+			free(copy);
+			return NULL;
+		}
+	}
+	return copy;
+}
+
+static void free_string_array(char **strings, size_t count)
+{
+	size_t i;
+
+	if (strings == NULL) {
+		return;
+	}
+	for (i = 0; i < count; i++) {
+		free(strings[i]);
+	}
+	free(strings);
+}
+
+static char *dup_normalised(const char *path)
+{
+	char *copy = launcher_strdup(path);
+	size_t len;
+
+	if (copy == NULL) {
+		return NULL;
+	}
+	len = strlen(copy);
+	while (len > 1 && copy[len - 1] == '/') {
+		copy[--len] = '\0';
+	}
+	return copy;
+}
+
+static int64_t wall_now_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+		return 0;
+	}
+	return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static void set_state(launcher_index_system *system,
+		      launcher_index_system_state state)
+{
+	atomic_store(&system->state, (int)state);
+}
+
+static void progress_trampoline(void *context,
+				const launcher_scan_progress *progress,
+				const char *current_path)
+{
+	launcher_index_system *system = context;
+
+	atomic_store(&system->p_scanned, progress->entries_scanned);
+	if (system->user_progress != NULL) {
+		system->user_progress(system->user_context, progress,
+				      current_path);
+	}
+}
+
+/* ---------------- snapshot publishing ---------------- */
+
+struct publish_capture {
+	launcher_array entries;
+	bool failed;
+};
+
+static void capture_entry(void *ctx, const launcher_file_record *record)
+{
+	struct publish_capture *capture = ctx;
+	launcher_index_entry entry;
+	char *path_copy;
+	const char *slash;
+
+	if (capture->failed || record->path == NULL) {
+		capture->failed = true;
+		return;
+	}
+	path_copy = launcher_strdup(record->path);
+	if (path_copy == NULL) {
+		capture->failed = true;
+		return;
+	}
+	slash = strrchr(path_copy, '/');
+	entry.path = path_copy;
+	entry.basename = (char *)(slash != NULL ? slash + 1 : path_copy);
+	entry.kind = record->kind;
+	entry.hidden = entry.basename[0] == '.';
+	entry.size_bytes = record->size_bytes;
+	entry.mtime_ns = record->mtime_ns;
+	entry.device_id = record->device_id;
+	entry.inode_number = record->inode_number;
+	if (!launcher_array_push(&capture->entries, &entry)) {
+		free(path_copy);
+		capture->failed = true;
+	}
+}
+
+/* Reload the published snapshot from the database. */
+static bool publish_snapshot(launcher_index_system *system)
+{
+	struct publish_capture capture;
+	launcher_array previous;
+
+	memset(&capture, 0, sizeof(capture));
+	if (!launcher_array_init(&capture.entries,
+				 sizeof(launcher_index_entry)) ||
+	    !launcher_database_list(system->db, capture_entry, &capture) ||
+	    capture.failed) {
+		if (capture.entries.elem_size != 0) {
+			launcher_scan_results_free(&capture.entries);
+		}
+		return false;
+	}
+
+	pthread_mutex_lock(&system->mutex);
+	previous = system->published;
+	system->published = capture.entries;
+	system->snapshot_generation++;
+	pthread_mutex_unlock(&system->mutex);
+
+	launcher_scan_results_free(&previous);
+	return true;
+}
+
+struct path_capture {
+	launcher_array paths; /* of char * */
+	bool failed;
+};
+
+static void capture_path(void *ctx, const launcher_file_record *record)
+{
+	struct path_capture *capture = ctx;
+	char *copy = launcher_strdup(record->path != NULL ? record->path : "");
+
+	if (copy == NULL || !launcher_array_push(&capture->paths, &copy)) {
+		free(copy);
+		capture->failed = true;
+	}
+}
+
+/* Delete DB rows whose paths are absent from a completed scan. */
+static bool delete_stale(launcher_index_system *system,
+			 const launcher_array *scanned)
+{
+	struct path_capture db_paths;
+	char **stale = NULL;
+	size_t stale_count = 0;
+	size_t stale_cap = 0;
+	size_t db_index = 0;
+	size_t scan_index = 0;
+	bool ok = true;
+
+	memset(&db_paths, 0, sizeof(db_paths));
+	if (!launcher_array_init(&db_paths.paths, sizeof(char *)) ||
+	    !launcher_database_list(system->db, capture_path, &db_paths) ||
+	    db_paths.failed) {
+		ok = false;
+		goto out;
+	}
+	while (db_index < db_paths.paths.len) {
+		char *db_path = ((char **)db_paths.paths.data)[db_index];
+		const char *scan_path = NULL;
+		int cmp;
+
+		if (scan_index < scanned->len) {
+			const launcher_index_entry *entry =
+				&((const launcher_index_entry *)scanned->data)[scan_index];
+
+			scan_path = entry->path;
+		}
+		cmp = scan_path != NULL ? strcmp(db_path, scan_path) : 1;
+		if (cmp == 0) {
+			db_index++;
+			scan_index++;
+		} else if (scan_path == NULL || cmp < 0) {
+			if (stale_count == stale_cap) {
+				size_t new_cap = stale_cap != 0 ? stale_cap * 2 : 64;
+				char **grown = realloc(stale,
+						      new_cap * sizeof(*grown));
+
+				if (grown == NULL) {
+					ok = false;
+					break;
+				}
+				stale = grown;
+				stale_cap = new_cap;
+			}
+			stale[stale_count++] = db_path;
+			db_index++;
+		} else {
+			scan_index++;
+		}
+	}
+	if (ok && stale_count > 0) {
+		ok = launcher_database_delete_many(
+			system->db, (const char *const *)stale, stale_count);
+	}
+out:
+	free(stale);
+	if (db_paths.paths.elem_size != 0) {
+		size_t i;
+
+		for (i = 0; i < db_paths.paths.len; i++) {
+			free(((char **)db_paths.paths.data)[i]);
+		}
+		launcher_array_deinit(&db_paths.paths);
+	}
+	return ok;
+}
+
+/* ---------------- coordinator worker ---------------- */
+
+static void *worker_main(void *arg)
+{
+	launcher_index_system *system = arg;
+	size_t i;
+	int rc;
+
+	set_state(system, LAUNCHER_INDEX_SYSTEM_SCANNING);
+	atomic_store(&system->scan_in_progress, true);
+
+	/* Watches first: changes during the scan queue in inotify and
+	 * are applied right after it. */
+	for (i = 0; i < system->scan_config.root_count; i++) {
+		launcher_watcher_register_tree(system->watcher,
+					       system->scan_config.roots[i]);
+	}
+
+	pthread_mutex_lock(&system->mutex);
+	system->scan_completed = false;
+	pthread_mutex_unlock(&system->mutex);
+
+	if (system->refresh_on_start) {
+		launcher_array scanned = {0};
+		launcher_scan_stats scan_stats;
+		launcher_time_point start = launcher_time_now();
+		launcher_time_point end;
+		bool scan_ok = launcher_scan(&system->scan_config, &scanned,
+					     &scan_stats);
+
+		end = launcher_time_now();
+		pthread_mutex_lock(&system->mutex);
+		system->last_scan = scan_stats;
+		system->scan_duration_ns =
+			launcher_time_elapsed_ns(start, end);
+		system->scan_completed = scan_ok;
+		pthread_mutex_unlock(&system->mutex);
+		atomic_store(&system->scan_in_progress, false);
+
+		if (scan_ok) {
+			if (launcher_database_upsert_entries(
+				    system->db, &scanned, wall_now_ns()) &&
+			    scan_stats.roots_failed == 0) {
+				delete_stale(system, &scanned);
+			}
+			publish_snapshot(system);
+			/* events queued during the scan */
+			{
+				int drained = 0;
+				int step;
+
+				while ((step = launcher_watcher_poll(
+						     system->watcher, 0)) > 0) {
+					drained += step;
+				}
+				if (drained > 0) {
+					publish_snapshot(system);
+				}
+			}
+		}
+		launcher_scan_results_free(&scanned);
+	} else {
+		atomic_store(&system->scan_in_progress, false);
+		pthread_mutex_lock(&system->mutex);
+		system->scan_completed = true;
+		pthread_mutex_unlock(&system->mutex);
+	}
+
+	set_state(system, LAUNCHER_INDEX_SYSTEM_WATCHING);
+	while (!atomic_load(&system->stop_requested)) {
+		rc = launcher_watcher_poll(system->watcher, 50);
+		if (rc > 0) {
+			publish_snapshot(system);
+		} else if (rc < 0) {
+			atomic_fetch_add(&system->errors, 1);
+		}
+	}
+	set_state(system, LAUNCHER_INDEX_SYSTEM_STOPPED);
+	return NULL;
+}
+
+/* ---------------- lifecycle ---------------- */
+
+launcher_index_system *launcher_index_system_create(
+	const launcher_index_system_config *config)
+{
+	launcher_index_system *system;
+	size_t i;
+
+	if (config == NULL || config->db_path == NULL ||
+	    config->scan.roots == NULL || config->scan.root_count == 0) {
+		return NULL;
+	}
+	for (i = 0; i < config->scan.root_count; i++) {
+		if (config->scan.roots[i] == NULL) {
+			return NULL;
+		}
+	}
+	for (i = 0; i < config->scan.exclude_count; i++) {
+		if (config->scan.exclude_patterns[i] == NULL) {
+			return NULL;
+		}
+	}
+	system = calloc(1, sizeof(*system));
+	if (system == NULL) {
+		return NULL;
+	}
+	atomic_init(&system->stop_requested, false);
+	atomic_init(&system->state, LAUNCHER_INDEX_SYSTEM_STOPPED);
+	atomic_init(&system->errors, 0);
+	atomic_init(&system->p_scanned, 0);
+	atomic_init(&system->scan_in_progress, false);
+	if (pthread_mutex_init(&system->mutex, NULL) != 0) {
+		free(system);
+		return NULL;
+	}
+	system->mutex_ready = true;
+	memset(&system->published, 0, sizeof(system->published));
+
+	system->db_path = launcher_strdup(config->db_path);
+	system->scan_config = config->scan;
+	/* owned copies are installed below; until then destroy must not
+	 * free the caller's original arrays */
+	system->scan_config.roots = NULL;
+	system->scan_config.exclude_patterns = NULL;
+	system->refresh_on_start = config->refresh_on_start;
+	system->user_progress = config->scan.progress;
+	system->user_context = config->scan.progress_context;
+	system->scan_config.progress = progress_trampoline;
+	system->scan_config.progress_context = system;
+
+	{
+		char **roots = dup_string_array(config->scan.roots,
+						config->scan.root_count);
+		char **excludes = dup_string_array(
+			config->scan.exclude_patterns, config->scan.exclude_count);
+
+		if (system->db_path == NULL || roots == NULL ||
+		    (config->scan.exclude_count > 0 && excludes == NULL)) {
+			free_string_array(roots, config->scan.root_count);
+			free_string_array(excludes, config->scan.exclude_count);
+			launcher_index_system_destroy(system);
+			return NULL;
+		}
+		for (i = 0; i < config->scan.root_count; i++) {
+			char *normalised = dup_normalised(roots[i]);
+
+			if (normalised == NULL) {
+				free_string_array(roots, config->scan.root_count);
+				free_string_array(excludes,
+						  config->scan.exclude_count);
+				launcher_index_system_destroy(system);
+				return NULL;
+			}
+			free(roots[i]);
+			roots[i] = normalised;
+		}
+		system->scan_config.roots = (const char **)roots;
+		system->scan_config.exclude_patterns = (const char **)excludes;
+	}
+	return system;
+}
+
+bool launcher_index_system_init(launcher_index_system *system)
+{
+	size_t count = 0;
+
+	if (system == NULL || system->initialized) {
+		return false;
+	}
+	system->db = launcher_database_open(system->db_path);
+	if (system->db == NULL) {
+		return false;
+	}
+	system->watcher = launcher_watcher_create(&system->scan_config);
+	if (system->watcher == NULL ||
+	    !launcher_watcher_attach_database(system->watcher, system->db)) {
+		launcher_watcher_destroy(system->watcher);
+		system->watcher = NULL;
+		launcher_database_close(system->db);
+		system->db = NULL;
+		return false;
+	}
+	if (!publish_snapshot(system)) {
+		launcher_watcher_destroy(system->watcher);
+		system->watcher = NULL;
+		launcher_database_close(system->db);
+		system->db = NULL;
+		return false;
+	}
+	pthread_mutex_lock(&system->mutex);
+	count = system->published.len;
+	system->restored_existing_index = count > 0;
+	system->initialized = true;
+	pthread_mutex_unlock(&system->mutex);
+	set_state(system, LAUNCHER_INDEX_SYSTEM_READY);
+	return true;
+}
+
+bool launcher_index_system_start(launcher_index_system *system)
+{
+	if (system == NULL || !system->initialized || system->worker_started) {
+		return false;
+	}
+	atomic_store(&system->stop_requested, false);
+	system->worker_started = true;
+	if (pthread_create(&system->worker, NULL, worker_main, system) != 0) {
+		system->worker_started = false;
+		return false;
+	}
+	return true;
+}
+
+void launcher_index_system_stop(launcher_index_system *system)
+{
+	if (system == NULL || !system->worker_started) {
+		return;
+	}
+	atomic_store(&system->stop_requested, true);
+	pthread_join(system->worker, NULL);
+	system->worker_started = false;
+	set_state(system, LAUNCHER_INDEX_SYSTEM_STOPPED);
+}
+
+void launcher_index_system_destroy(launcher_index_system *system)
+{
+	if (system == NULL) {
+		return;
+	}
+	launcher_index_system_stop(system);
+	launcher_watcher_destroy(system->watcher);
+	launcher_database_close(system->db);
+	launcher_scan_results_free(&system->published);
+	free_string_array((char **)system->scan_config.roots,
+			  system->scan_config.root_count);
+	free_string_array((char **)system->scan_config.exclude_patterns,
+			  system->scan_config.exclude_count);
+	free(system->db_path);
+	if (system->mutex_ready) {
+		pthread_mutex_destroy(&system->mutex);
+	}
+	free(system);
+}
+
+/* ---------------- snapshot + status ---------------- */
+
+bool launcher_index_system_snapshot(launcher_index_system *system,
+				    launcher_array *out_entries)
+{
+	size_t i;
+	bool ok = true;
+
+	if (system == NULL || out_entries == NULL || !system->initialized) {
+		return false;
+	}
+	if (out_entries->elem_size == 0 &&
+	    !launcher_array_init(out_entries, sizeof(launcher_index_entry))) {
+		return false;
+	}
+	if (out_entries->elem_size != sizeof(launcher_index_entry)) {
+		return false;
+	}
+	pthread_mutex_lock(&system->mutex);
+	for (i = 0; i < system->published.len && ok; i++) {
+		const launcher_index_entry *source =
+			&((const launcher_index_entry *)system->published.data)[i];
+		launcher_index_entry copy;
+
+		copy.path = launcher_strdup(source->path);
+		if (copy.path == NULL) {
+			ok = false;
+			break;
+		}
+		copy.basename = copy.path + (source->basename - source->path);
+		copy.kind = source->kind;
+		copy.hidden = source->hidden;
+		copy.size_bytes = source->size_bytes;
+		copy.mtime_ns = source->mtime_ns;
+		copy.device_id = source->device_id;
+		copy.inode_number = source->inode_number;
+		if (!launcher_array_push(out_entries, &copy)) {
+			free(copy.path);
+			ok = false;
+		}
+	}
+	pthread_mutex_unlock(&system->mutex);
+	if (!ok) {
+		launcher_scan_results_free(out_entries);
+	}
+	return ok;
+}
+
+static uint64_t process_rss_bytes(void)
+{
+	FILE *fp = fopen("/proc/self/statm", "r");
+	long total_pages = 0;
+	long resident_pages = 0;
+	long page_size;
+
+	if (fp == NULL) {
+		return 0;
+	}
+	if (fscanf(fp, "%ld %ld", &total_pages, &resident_pages) != 2) {
+		resident_pages = 0;
+	}
+	fclose(fp);
+	page_size = sysconf(_SC_PAGESIZE);
+	if (resident_pages <= 0 || page_size <= 0) {
+		return 0;
+	}
+	return (uint64_t)resident_pages * (uint64_t)page_size;
+}
+
+static double process_cpu_seconds(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) {
+		return 0.0;
+	}
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+static uint64_t database_bytes(const char *db_path)
+{
+	static const char *const suffixes[] = {"", "-wal", "-shm"};
+	uint64_t total = 0;
+	size_t i;
+
+	for (i = 0; i < 3; i++) {
+		char *candidate;
+		struct stat st;
+		size_t len = db_path != NULL ? strlen(db_path) : 0;
+
+		if (db_path == NULL) {
+			return 0;
+		}
+		candidate = malloc(len + strlen(suffixes[i]) + 1);
+		if (candidate == NULL) {
+			continue;
+		}
+		memcpy(candidate, db_path, len);
+		memcpy(candidate + len, suffixes[i], strlen(suffixes[i]) + 1);
+		if (stat(candidate, &st) == 0) {
+			total += (uint64_t)st.st_size;
+		}
+		free(candidate);
+	}
+	return total;
+}
+
+bool launcher_index_system_get_status(launcher_index_system *system,
+				      launcher_index_system_status *out_status)
+{
+	launcher_watcher_stats watcher_stats;
+
+	if (system == NULL || out_status == NULL) {
+		return false;
+	}
+	memset(out_status, 0, sizeof(*out_status));
+	pthread_mutex_lock(&system->mutex);
+	out_status->initialized = system->initialized;
+	out_status->restored_existing_index = system->restored_existing_index;
+	out_status->scan_completed = system->scan_completed;
+	out_status->snapshot_entries = system->published.len;
+	out_status->indexed_entries = system->published.len;
+	out_status->snapshot_generation = system->snapshot_generation;
+	out_status->last_scan = system->last_scan;
+	out_status->scan_duration_ns = system->scan_duration_ns;
+	pthread_mutex_unlock(&system->mutex);
+
+	out_status->state =
+		(launcher_index_system_state)atomic_load(&system->state);
+	out_status->scan_in_progress = atomic_load(&system->scan_in_progress);
+	out_status->errors = atomic_load(&system->errors);
+	out_status->schema_version =
+		system->db != NULL
+			? launcher_database_schema_version(system->db)
+			: -1;
+	out_status->recovered_corruption =
+		system->db != NULL &&
+		launcher_database_recovered_corruption(system->db);
+	if (system->watcher != NULL &&
+	    launcher_watcher_get_stats(system->watcher, &watcher_stats)) {
+		out_status->watches_active = watcher_stats.watches_active;
+	}
+	if (out_status->scan_duration_ns > 0 &&
+	    out_status->last_scan.entries_indexed > 0) {
+		out_status->scan_entries_per_second =
+			(double)out_status->last_scan.entries_indexed /
+			((double)out_status->scan_duration_ns / 1000000000.0);
+	}
+	out_status->process_rss_bytes = process_rss_bytes();
+	out_status->process_cpu_seconds = process_cpu_seconds();
+	out_status->database_bytes = database_bytes(system->db_path);
+	return true;
+}

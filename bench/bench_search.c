@@ -21,6 +21,7 @@
 #include "launcher/array.h"
 #include "launcher/matcher.h"
 #include "launcher/memory.h"
+#include "launcher/search.h"
 #include "launcher/time_util.h"
 
 #define BENCH_SEED UINT64_C(0x9E3779B97F4A7C15)
@@ -156,6 +157,99 @@ static bool scan_once(char **items, size_t size, const char *query,
 	return true;
 }
 
+#define ENGINE_BENCH_REPEATS 15
+
+/* Async engine latency at 100k candidates: time from submit() to
+ * wait_results() returning that query's published results, with the
+ * single worker scanning the registered catalogue. */
+static bool engine_bench(void)
+{
+	static const char *const engine_queries[] = {
+		"f", "fire", "firefox", "notes", "src/main", "zxqw-absent",
+	};
+	const size_t size = 100000;
+	launcher_array catalogue;
+	launcher_candidate *specs;
+	launcher_search_engine *engine;
+	launcher_result results[8];
+	size_t q;
+	size_t i;
+
+	if (!catalogue_build(&catalogue, size)) {
+		launcher_array_deinit(&catalogue);
+		return false;
+	}
+	specs = calloc(size, sizeof(*specs));
+	engine = launcher_search_create(8);
+	if (specs == NULL || engine == NULL) {
+		fprintf(stderr, "bench_search: engine setup failed\n");
+		free(specs);
+		launcher_search_destroy(engine);
+		catalogue_free(&catalogue);
+		return false;
+	}
+	for (i = 0; i < size; i++) {
+		char *text = ((char **)catalogue.data)[i];
+
+		specs[i].id = (uint64_t)i + 1;
+		specs[i].text = text;
+		specs[i].title = text;
+		specs[i].subtitle = "";
+		specs[i].type = LAUNCHER_RESULT_FILE;
+	}
+	if (!launcher_search_register_collection(engine, specs, size) ||
+	    !launcher_search_start(engine)) {
+		fprintf(stderr, "bench_search: engine setup failed\n");
+		free(specs);
+		launcher_search_destroy(engine);
+		catalogue_free(&catalogue);
+		return false;
+	}
+	free(specs); /* engine copied the strings */
+
+	printf("# engine: submit->results latency, 100000 candidates, "
+	       "max_results=8\n");
+	printf("engine_dataset,query,matches,median_ms,p95_ms,max_ms\n");
+	for (q = 0; q < sizeof(engine_queries) / sizeof(engine_queries[0]); q++) {
+		int64_t elapsed_ns[ENGINE_BENCH_REPEATS];
+		size_t matches = 8;
+		int iter;
+		size_t p95_index;
+
+		for (iter = 0; iter < BENCH_WARMUP + ENGINE_BENCH_REPEATS; iter++) {
+			launcher_time_point start = launcher_time_now();
+			launcher_time_point end;
+			uint64_t generation = 0;
+			size_t count = 0;
+
+			if (launcher_search_submit(engine, engine_queries[q]) == 0 ||
+			    !launcher_search_wait_results(engine, results, 8,
+							  &generation, &count, 5000)) {
+				fprintf(stderr, "bench_search: engine query failed\n");
+				launcher_search_destroy(engine);
+				catalogue_free(&catalogue);
+				return false;
+			}
+			end = launcher_time_now();
+			matches = count;
+			if (iter >= BENCH_WARMUP) {
+				elapsed_ns[iter - BENCH_WARMUP] =
+					launcher_time_elapsed_ns(start, end);
+			}
+		}
+		qsort(elapsed_ns, ENGINE_BENCH_REPEATS, sizeof(elapsed_ns[0]),
+		      compare_elapsed);
+		p95_index = (size_t)((95 * ENGINE_BENCH_REPEATS + 99) / 100) - 1;
+		printf("%zu,%s,%zu,%.3f,%.3f,%.3f\n", size, engine_queries[q],
+		       matches, (double)elapsed_ns[ENGINE_BENCH_REPEATS / 2] / 1e6,
+		       (double)elapsed_ns[p95_index] / 1e6,
+		       (double)elapsed_ns[ENGINE_BENCH_REPEATS - 1] / 1e6);
+	}
+	launcher_search_destroy(engine);
+	catalogue_free(&catalogue);
+	return true;
+}
+
 int main(void)
 {
 	static const size_t sizes[] = {1000, 10000, 50000, 100000};
@@ -214,6 +308,9 @@ int main(void)
 			       matches, median_ms, p95_ms, max_ms);
 		}
 		catalogue_free(&catalogue);
+	}
+	if (!engine_bench()) {
+		return 1;
 	}
 	return 0;
 }
