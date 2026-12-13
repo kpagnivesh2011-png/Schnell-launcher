@@ -45,6 +45,9 @@ typedef struct {
 	 * (2 bits per letter/digit, counts capped at 3) used as a
 	 * provably-safe candidate pre-filter. */
 	size_t basename_offset;
+	uint32_t text_len;
+	uint32_t title_len;
+	uint32_t basename_len;
 	uint64_t letter_counts;
 	uint64_t digit_counts;
 	uint8_t field_flags;
@@ -488,9 +491,16 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 		quality + (tier == 2 ? engine->ranking_weights.prefix_bonus : 0.0) +
 		(best_is_name ? engine->ranking_weights.name_bonus : 0.0) +
 		engine->ranking_weights.type_bonus[cand->type];
-	out->usage_score = launcher_ranking_usage_score(
-		&engine->ranking_weights, cand->use_count,
-		cand->last_used_unix_ns, now_unix_ns);
+	/* usage_score is identically 0 for never-used candidates
+	 * (frequency term 0, recency gated on use_count > 0, and
+	 * invalid/zero-cap weights also score 0): skip the call. */
+	out->usage_score = cand->use_count == 0
+				   ? 0.0
+				   : launcher_ranking_usage_score(
+					     &engine->ranking_weights,
+					     cand->use_count,
+					     cand->last_used_unix_ns,
+					     now_unix_ns);
 	out->match_field = best_field;
 	out->match_positions = NULL; /* filled for finalists in run_search */
 	out->match_count = 0;
@@ -577,6 +587,222 @@ static bool query_signature_passes(const stored_candidate *cand,
 	return true;
 }
 
+/*
+ * Single-character top-K bound rejection.
+ *
+ * When the result list is full, most broad-query matches cannot
+ * enter it. For a one-byte query we can prove that in O(1) from
+ * registration-time metadata alone:
+ *
+ * - Exact fields (length 1, folded equal) are excluded up front;
+ *   those candidates take the full evaluation path (their score
+ *   is +infinity, tier 3).
+ * - Otherwise the tier is 2 iff some field starts with the query
+ *   byte (first chars only), else 1.
+ * - The fzy score of any matched field of length m is at most
+ *   U(m-1), where U is the upper envelope of the DP recurrence
+ *   (bonus <= 0.9): U(-1) = -inf, U(k) = max(k*GAP_LEADING + 0.9,
+ *   U(k-1) + GAP_TRAILING), computed with the identical double
+ *   operations as the DP itself, so the bound holds bit-exactly
+ *   (induction over the recurrence; FP + and * are monotone).
+ *   The best field score is therefore at most U(min_len - 1)
+ *   over the three field lengths, and relevance is at most
+ *   clamp(that) + prefix bonus (if tier 2 possible) + name bonus
+ *   + type bonus, added in evaluate_candidate's exact order.
+ *
+ * The candidate is skipped only when the tuple comparison
+ * against the current last incumbent is decided by these bounds
+ * (tier, then relevance, then exact usage, then score, then
+ * sequence): if the actual tier is below the bound tier, or the
+ * actual relevance/usage/score is below its bound, the candidate
+ * still ranks after the incumbent, and a duplicate incumbent
+ * ranks before it by the same total order. Anything undecided
+ * falls through to full evaluation. Equivalence with the generic
+ * path is pinned by a brute-force oracle test in test_search.
+ */
+static bool single_char_cannot_enter(
+	const struct launcher_search_engine *engine,
+	const stored_candidate *cand, const char *query,
+	const double *ub_by_len, int64_t now_unix_ns,
+	const launcher_result *last)
+{
+	unsigned char folded =
+		(unsigned char)ascii_lower((unsigned char)query[0]);
+	const char *basename = cand->text + cand->basename_offset;
+	bool first_matches;
+	int tier_ub;
+	size_t min_len;
+	double score_ub;
+	double relevance_ub;
+	double usage;
+
+	if ((cand->text_len == 1 &&
+	     (unsigned char)ascii_lower((unsigned char)cand->text[0]) ==
+		     folded) ||
+	    (cand->title_len == 1 &&
+	     (unsigned char)ascii_lower((unsigned char)cand->title[0]) ==
+		     folded) ||
+	    (cand->basename_len == 1 &&
+	     (unsigned char)ascii_lower((unsigned char)basename[0]) ==
+		     folded)) {
+		return false; /* exact field: full evaluation */
+	}
+	first_matches =
+		(unsigned char)ascii_lower((unsigned char)cand->text[0]) ==
+			folded ||
+		(unsigned char)ascii_lower((unsigned char)cand->title[0]) ==
+			folded ||
+		(unsigned char)ascii_lower((unsigned char)basename[0]) ==
+			folded;
+	tier_ub = first_matches ? 2 : 1;
+	if (tier_ub < last->rank_tier) {
+		return true;
+	}
+	if (tier_ub > last->rank_tier) {
+		return false;
+	}
+	min_len = cand->text_len;
+	if (cand->title_len < min_len) {
+		min_len = cand->title_len;
+	}
+	if (cand->basename_len < min_len) {
+		min_len = cand->basename_len;
+	}
+	if (min_len == 0) {
+		return false;
+	}
+	score_ub = ub_by_len[min_len > 1024 ? 1024 : min_len];
+	relevance_ub =
+		clamp_quality(score_ub) +
+		(tier_ub == 2 ? engine->ranking_weights.prefix_bonus : 0.0) +
+		engine->ranking_weights.name_bonus +
+		engine->ranking_weights.type_bonus[cand->type];
+	if (relevance_ub < last->relevance_score) {
+		return true;
+	}
+	if (relevance_ub > last->relevance_score &&
+	    relevance_ub - last->relevance_score >= 0.01) {
+		return false;
+	}
+	if (relevance_ub == last->relevance_score &&
+	    score_ub > last->score && score_ub - last->score >= 0.01) {
+		return false;
+	}
+	/* Close call (within a few ULPs): the envelope bound can sit
+	 * 1-2 ULP above the true DP value (multiply vs repeated-add
+	 * rounding), which would defeat the equality cascade below.
+	 * Tighten rigorously: score the shortest field(s) exactly
+	 * with the public matcher, and bound every longer field by
+	 * the envelope at its length (at least ~0.005 below the
+	 * shortest field's envelope, so no longer field can beat
+	 * the exact shortest-field score by more than that gap). */
+	{
+		const char *fields[3];
+		size_t lens[3];
+		double tight = -INFINITY;
+		size_t f;
+
+		fields[0] = cand->text;
+		lens[0] = cand->text_len;
+		fields[1] = cand->title;
+		lens[1] = cand->title_len;
+		fields[2] = basename;
+		lens[2] = cand->basename_len;
+		{
+			double exact_scores[3];
+			bool exact_done[3] = {false, false, false};
+			bool exact_matched[3] = {false, false, false};
+
+			for (f = 0; f < 3; f++) {
+				if (lens[f] != min_len) {
+					continue;
+				}
+				/* Reuse an identical field's exact score
+				 * (title==text / title==basename flags, or
+				 * basename==whole text) instead of
+				 * rescanning the same string. */
+				if (f == 1 && (cand->field_flags & 1U) != 0 &&
+				    exact_done[0]) {
+					if (exact_matched[0] &&
+					    exact_scores[0] > tight) {
+						tight = exact_scores[0];
+					}
+					continue;
+				}
+				if (f == 2 && cand->basename_offset == 0 &&
+				    exact_done[0]) {
+					if (exact_matched[0] &&
+					    exact_scores[0] > tight) {
+						tight = exact_scores[0];
+					}
+					continue;
+				}
+				if (f == 2 &&
+				    (cand->field_flags & 2U) != 0 &&
+				    exact_done[1]) {
+					if (exact_matched[1] &&
+					    exact_scores[1] > tight) {
+						tight = exact_scores[1];
+					}
+					continue;
+				}
+				exact_done[f] = true;
+				exact_matched[f] = launcher_matcher_score(
+					query, fields[f], &exact_scores[f]);
+				if (exact_matched[f] &&
+				    exact_scores[f] > tight) {
+					tight = exact_scores[f];
+				}
+			}
+		}
+		for (f = 0; f < 3; f++) {
+			if (lens[f] == min_len) {
+				continue;
+			} else {
+				double bound =
+					ub_by_len[lens[f] > 1024
+						  ? 1024
+						  : lens[f]];
+
+				if (bound > tight) {
+					tight = bound;
+				}
+			}
+		}
+		score_ub = tight;
+		relevance_ub =
+			clamp_quality(score_ub) +
+			(tier_ub == 2 ? engine->ranking_weights.prefix_bonus
+				      : 0.0) +
+			engine->ranking_weights.name_bonus +
+			engine->ranking_weights.type_bonus[cand->type];
+		if (relevance_ub < last->relevance_score) {
+			return true;
+		}
+		if (relevance_ub > last->relevance_score) {
+			return false;
+		}
+	}
+	usage = cand->use_count == 0
+			? 0.0
+			: launcher_ranking_usage_score(
+				  &engine->ranking_weights, cand->use_count,
+				  cand->last_used_unix_ns, now_unix_ns);
+	if (usage < last->usage_score) {
+		return true;
+	}
+	if (usage > last->usage_score) {
+		return false;
+	}
+	if (score_ub < last->score) {
+		return true;
+	}
+	if (score_ub > last->score) {
+		return false;
+	}
+	return cand->sequence > last->sequence;
+}
+
 /* Scan the whole catalogue for the worker's current query. Fills
  * engine->worker_results/worker_count. Returns false if the search
  * was cancelled (obsolete or shutting down) part-way through. */
@@ -611,7 +837,23 @@ static bool run_search(struct launcher_search_engine *engine,
 	}
 	{
 		query_signature signature;
+		double ub_by_len[1025];
+		bool single_char =
+			local_query[0] != '\0' && local_query[1] == '\0';
 
+		if (single_char) {
+			double envelope = -INFINITY;
+			size_t k;
+
+			ub_by_len[0] = INFINITY;
+			for (k = 0; k < 1024; k++) {
+				double via_gap = envelope + -0.005;
+				double score = (double)k * -0.005 + 0.9;
+
+				envelope = score > via_gap ? score : via_gap;
+				ub_by_len[k + 1] = envelope;
+			}
+		}
 		query_signature_build(local_query, &signature);
 		now_unix_ns = wall_clock_unix_ns();
 		for (i = 0; i < total; i++) {
@@ -623,6 +865,16 @@ static bool run_search(struct launcher_search_engine *engine,
 			}
 			if (!query_signature_passes(&candidates[i],
 						    &signature)) {
+				continue;
+			}
+			if (single_char &&
+			    engine->worker_count == engine->max_results &&
+			    single_char_cannot_enter(
+				    engine, &candidates[i], local_query,
+				    ub_by_len,
+				    now_unix_ns,
+				    &engine->worker_results[engine->worker_count -
+							   1])) {
 				continue;
 			}
 			if (!evaluate_candidate(engine, local_query,
@@ -1097,6 +1349,12 @@ static bool candidate_block_alloc(const launcher_candidate *spec,
 	memcpy(cursor, subtitle, subtitle_len);
 	out->subtitle = cursor;
 	out->basename_offset = basename_offset_of(out->text);
+	out->text_len = text_len - 1 > UINT32_MAX ? UINT32_MAX
+						  : (uint32_t)(text_len - 1);
+	out->title_len = title_len - 1 > UINT32_MAX
+				 ? UINT32_MAX
+				 : (uint32_t)(title_len - 1);
+	out->basename_len = out->text_len - (uint32_t)out->basename_offset;
 	out->field_flags = 0;
 	if (strcmp(out->title, out->text) == 0) {
 		out->field_flags |= 1U;

@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "launcher/config.h"
 #include "launcher/matcher.h"
+#include "launcher/string_util.h"
 #include "launcher/memory.h"
 #include "launcher/search.h"
 
@@ -326,12 +328,366 @@ static void test_catalogue_delta_and_positions(void)
 	launcher_search_destroy(engine);
 }
 
+/* ---- brute-force oracle for ranking equivalence ---- */
+
+typedef struct {
+	const launcher_candidate *spec;
+	size_t sequence;
+	int tier;
+	double relevance;
+	double usage;
+	double score;
+} oracle_entry;
+
+static char ascii_fold_oracle(unsigned char c)
+{
+	return (char)(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+}
+
+static bool starts_with_ci_oracle(const char *s, const char *prefix)
+{
+	while (*prefix != '\0') {
+		if (ascii_fold_oracle((unsigned char)*s) !=
+		    ascii_fold_oracle((unsigned char)*prefix)) {
+			return false;
+		}
+		s++;
+		prefix++;
+	}
+	return true;
+}
+
+static const char *basename_oracle(const char *text)
+{
+	const char *end = text + strlen(text);
+	const char *p = end;
+	const char *slash = NULL;
+	const char *q;
+
+	while (p > text && p[-1] == '/') {
+		p--;
+	}
+	for (q = text; q < p; q++) {
+		if (*q == '/') {
+			slash = q;
+		}
+	}
+	return slash != NULL ? slash + 1 : text;
+}
+
+static double clamp_oracle(double score)
+{
+	if (score > LAUNCHER_RANK_QUALITY_CAP) {
+		return LAUNCHER_RANK_QUALITY_CAP;
+	}
+	if (score < -LAUNCHER_RANK_QUALITY_CAP) {
+		return -LAUNCHER_RANK_QUALITY_CAP;
+	}
+	return score;
+}
+
+static int oracle_cmp(const void *a, const void *b)
+{
+	const oracle_entry *ea = a;
+	const oracle_entry *eb = b;
+
+	if (ea->tier != eb->tier) {
+		return ea->tier < eb->tier ? 1 : -1;
+	}
+	if (ea->relevance != eb->relevance) {
+		return ea->relevance < eb->relevance ? 1 : -1;
+	}
+	if (ea->usage != eb->usage) {
+		return ea->usage < eb->usage ? 1 : -1;
+	}
+	if (ea->score != eb->score) {
+		return ea->score < eb->score ? 1 : -1;
+	}
+	return ea->sequence < eb->sequence ? -1 : 1;
+}
+
+static bool oracle_same_identity(const launcher_candidate *a,
+				 const launcher_candidate *b)
+{
+	return a->type == b->type &&
+	       launcher_str_eq_ignore_ascii_case(a->text, b->text) &&
+	       launcher_str_eq_ignore_ascii_case(a->title, b->title) &&
+	       launcher_str_eq_ignore_ascii_case(a->subtitle, b->subtitle);
+}
+
+/* Compare the engine's complete top-8 against a brute-force
+ * reimplementation of the documented ranking (all locals; usage
+ * is now-independent here because every last_used is 0). */
+static void check_oracle_query(launcher_search_engine *engine,
+			       const launcher_candidate *specs, size_t count,
+			       const char *query)
+{
+	launcher_ranking_weights weights =
+		launcher_ranking_default_weights();
+	oracle_entry *entries = calloc(count, sizeof(*entries));
+	launcher_result results[8];
+	uint64_t generation = 0;
+	size_t entry_count = 0;
+	size_t kept = 0;
+	size_t i;
+	size_t f;
+
+	CHECK(entries != NULL);
+	if (entries == NULL) {
+		return;
+	}
+	for (i = 0; i < count; i++) {
+		const launcher_candidate *spec = &specs[i];
+		const char *fields[3];
+		bool is_name[3];
+		bool any = false;
+		bool best_is_name = false;
+		int best_field = 0;
+		double best_score = 0.0;
+		int tier = 1;
+		double quality;
+		oracle_entry *entry;
+
+		fields[0] = spec->text;
+		is_name[0] = false;
+		fields[1] = spec->title;
+		is_name[1] = true;
+		fields[2] = basename_oracle(spec->text);
+		is_name[2] = true;
+		for (f = 0; f < 3; f++) {
+			double field_score = 0.0;
+
+			if (!launcher_matcher_score(query, fields[f],
+						    &field_score)) {
+				continue;
+			}
+			if (launcher_str_eq_ignore_ascii_case(query,
+							      fields[f])) {
+				tier = 3;
+			} else if (tier < 2 &&
+				   starts_with_ci_oracle(fields[f], query)) {
+				tier = 2;
+			}
+			if (!any || field_score > best_score ||
+			    (field_score == best_score && is_name[f] &&
+			     !best_is_name)) {
+				best_score = field_score;
+				best_is_name = is_name[f];
+				best_field = (int)f;
+			}
+			(void)best_field;
+			any = true;
+		}
+		if (!any) {
+			continue;
+		}
+		entry = &entries[entry_count++];
+		entry->spec = spec;
+		entry->sequence = i;
+		entry->tier = tier;
+		entry->score = best_score;
+		quality = tier == 3 ? LAUNCHER_RANK_EXACT_QUALITY
+				    : clamp_oracle(best_score);
+		entry->relevance =
+			quality +
+			(tier == 2 ? weights.prefix_bonus : 0.0) +
+			(best_is_name ? weights.name_bonus : 0.0) +
+			weights.type_bonus[spec->type];
+		entry->usage = launcher_ranking_usage_score(
+			&weights, spec->use_count, spec->last_used_unix_ns,
+			INT64_C(1700000000000000000));
+	}
+	qsort(entries, entry_count, sizeof(*entries), oracle_cmp);
+	/* dedup (first = best-ranked copy wins), then truncate to 8 */
+	{
+		size_t write_index = 0;
+
+		for (i = 0; i < entry_count; i++) {
+			size_t j;
+			bool duplicate = false;
+
+			for (j = 0; j < write_index; j++) {
+				if (oracle_same_identity(entries[i].spec,
+							 entries[j].spec)) {
+					duplicate = true;
+					break;
+				}
+			}
+			if (!duplicate) {
+				entries[write_index++] = entries[i];
+			}
+		}
+		entry_count = write_index;
+	}
+	if (entry_count > 8) {
+		entry_count = 8;
+	}
+
+	CHECK(launcher_search_submit(engine, query) != 0);
+	CHECK(launcher_search_wait_results(engine, results, 8, &generation,
+					   &kept, 10000));
+	/* kept temporarily holds the engine count for the CHECK below */
+	CHECK(kept == entry_count);
+	for (i = 0; i < kept && i < entry_count; i++) {
+		CHECK(results[i].candidate_id == entries[i].spec->id);
+		CHECK(results[i].type == entries[i].spec->type);
+		CHECK(results[i].rank_tier == entries[i].tier);
+		CHECK(results[i].relevance_score == entries[i].relevance);
+		CHECK(results[i].usage_score == entries[i].usage);
+		CHECK(results[i].score == entries[i].score);
+	}
+	free(entries);
+}
+
+static void test_single_char_oracle(void)
+{
+	enum { N = 3000 };
+	static const char *const exacts[] = {"a", "f", "z", "1", "/"};
+	static const char *const queries[] = {
+		"f", "a", "z", "1", "/", "F", "fi", "file", "FILE", "aa",
+		"\xc3\xa9", /* é: two-byte query, generic path */
+	};
+	launcher_candidate *specs = calloc((size_t)N, sizeof(*specs));
+	char **owned = calloc((size_t)N * 3, sizeof(*owned));
+	launcher_search_engine *engine;
+	size_t i;
+	size_t q;
+
+	CHECK(specs != NULL && owned != NULL);
+	if (specs == NULL || owned == NULL) {
+		free(specs);
+		free(owned);
+		return;
+	}
+	for (i = 0; i < (size_t)N; i++) {
+		char text[128];
+		char title[128];
+		char subtitle[128];
+
+		switch (i % 6) {
+		case 0:
+			snprintf(text, 64, "file-%04zu.txt", i);
+			snprintf(title, sizeof(title), "%s", text);
+			subtitle[0] = '\0';
+			break;
+		case 1:
+			snprintf(text, 64, "dir%02zu/sub/file-%04zu.txt",
+				 i % 97, i);
+			snprintf(title, 64, "%s", text + strlen(text) - 12);
+			snprintf(subtitle, 64, "dir%02zu/sub", i % 97);
+			break;
+		case 2:
+			snprintf(text, 64, "%s", exacts[(i / 6) % 5]);
+			snprintf(title, sizeof(title), "%s", text);
+			snprintf(subtitle, 64, "exact");
+			break;
+		case 3: {
+			size_t run = 40 + (i % 50);
+			size_t k;
+
+			memset(text, 'x', run > 60 ? 60 : run);
+			text[run > 60 ? 60 : run] = '\0';
+			snprintf(text + strlen(text), 32, "/tail-%zu", i);
+			snprintf(title, 64, "tail-%zu", i);
+			snprintf(subtitle, 64, "deep");
+			(void)k;
+			break;
+		}
+		case 4:
+			snprintf(text, 64, "/opt/Thing-%zu.bin", i);
+			snprintf(title, 64, "Nice %zu", i);
+			snprintf(subtitle, 64, "opt");
+			break;
+		default:
+			snprintf(text, 64, "FILE-%04zu.TXT", i);
+			snprintf(title, sizeof(title), "%s", text);
+			subtitle[0] = '\0';
+			break;
+		}
+		specs[i].id = (uint64_t)i + 1;
+		specs[i].text = owned[i * 3] = launcher_strdup(text);
+		specs[i].title = owned[i * 3 + 1] = launcher_strdup(title);
+		specs[i].subtitle = owned[i * 3 + 2] =
+			launcher_strdup(subtitle);
+		specs[i].type = (launcher_result_type)(i % 3);
+		specs[i].use_count = (i % 7 == 0) ? 50 : (i % 5 == 0) ? 3 : 0;
+		specs[i].last_used_unix_ns = 0;
+		CHECK(specs[i].text != NULL && specs[i].title != NULL &&
+		      specs[i].subtitle != NULL);
+	}
+	/* duplicates of specs[42]: one strong (usage), one weak, and
+	 * one differing only by subtitle */
+	free((void *)specs[100].text);
+	free((void *)specs[100].title);
+	free((void *)specs[100].subtitle);
+	specs[100].text = launcher_strdup(specs[42].text);
+	specs[100].title = launcher_strdup(specs[42].title);
+	specs[100].subtitle = launcher_strdup(specs[42].subtitle);
+	specs[100].type = specs[42].type;
+	specs[100].use_count = 999;
+	owned[100 * 3] = (char *)specs[100].text;
+	owned[100 * 3 + 1] = (char *)specs[100].title;
+	owned[100 * 3 + 2] = (char *)specs[100].subtitle;
+	free((void *)specs[2000].text);
+	free((void *)specs[2000].title);
+	free((void *)specs[2000].subtitle);
+	specs[2000].text = launcher_strdup(specs[42].text);
+	specs[2000].title = launcher_strdup(specs[42].title);
+	specs[2000].subtitle = launcher_strdup(specs[42].subtitle);
+	specs[2000].type = specs[42].type;
+	specs[2000].use_count = 0;
+	owned[2000 * 3] = (char *)specs[2000].text;
+	owned[2000 * 3 + 1] = (char *)specs[2000].title;
+	owned[2000 * 3 + 2] = (char *)specs[2000].subtitle;
+	free((void *)specs[2001].text);
+	free((void *)specs[2001].title);
+	free((void *)specs[2001].subtitle);
+	specs[2001].text = launcher_strdup(specs[42].text);
+	specs[2001].title = launcher_strdup(specs[42].title);
+	specs[2001].subtitle = launcher_strdup("elsewhere");
+	specs[2001].type = specs[42].type;
+	owned[2001 * 3] = (char *)specs[2001].text;
+	owned[2001 * 3 + 1] = (char *)specs[2001].title;
+	owned[2001 * 3 + 2] = (char *)specs[2001].subtitle;
+	/* one overlong candidate (score -inf when matched) */
+	free((void *)specs[2999].text);
+	free((void *)specs[2999].title);
+	{
+		char *big = malloc(1101);
+
+		CHECK(big != NULL);
+		if (big != NULL) {
+			memset(big, 'a', 1100);
+			big[1100] = '\0';
+			specs[2999].text = big;
+			specs[2999].title = launcher_strdup(big);
+			owned[2999 * 3] = big;
+			owned[2999 * 3 + 1] = (char *)specs[2999].title;
+		}
+	}
+
+	engine = launcher_search_create(8);
+	CHECK(engine != NULL);
+	CHECK(launcher_search_register_collection(engine, specs, (size_t)N));
+	CHECK(launcher_search_start(engine));
+	for (q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+		check_oracle_query(engine, specs, (size_t)N, queries[q]);
+	}
+	launcher_search_destroy(engine);
+	for (i = 0; i < (size_t)N * 3; i++) {
+		free(owned[i]);
+	}
+	free(specs);
+	free(owned);
+}
+
 int main(void)
 {
 	test_small_engine();
 	test_rapid_supersede();
 	test_large_and_deterministic();
 	test_catalogue_delta_and_positions();
+	test_single_char_oracle();
 
 	if (failures != 0) {
 		fprintf(stderr, "test_search: %d check(s) failed\n", failures);

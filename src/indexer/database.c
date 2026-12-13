@@ -15,7 +15,7 @@
 
 #include "launcher/memory.h"
 
-#define LAUNCHER_SCHEMA_VERSION 2
+#define LAUNCHER_SCHEMA_VERSION 3
 
 struct launcher_database {
 	sqlite3 *conn;
@@ -200,7 +200,7 @@ static bool schema_matches_v2(sqlite3 *conn)
 	       table_exists(conn, "changes") && table_exists(conn, "meta");
 }
 
-static bool create_schema_v2(sqlite3 *conn)
+static bool create_schema_v3(sqlite3 *conn)
 {
 	static const char *const statements[] = {
 		"CREATE TABLE files ("
@@ -215,9 +215,6 @@ static bool create_schema_v2(sqlite3 *conn)
 		" device_id INTEGER,"
 		" inode_number INTEGER,"
 		" indexed_at INTEGER NOT NULL)",
-		"CREATE INDEX files_basename_idx ON files(basename)",
-		"CREATE INDEX files_parent_idx ON files(parent_path)",
-		"CREATE INDEX files_kind_idx ON files(kind)",
 		"CREATE TABLE changes ("
 		" seq INTEGER PRIMARY KEY,"
 		" path TEXT NOT NULL,"
@@ -226,7 +223,7 @@ static bool create_schema_v2(sqlite3 *conn)
 		" key TEXT PRIMARY KEY,"
 		" value INTEGER NOT NULL)",
 		"INSERT INTO meta(key,value) VALUES('rev',0)",
-		"PRAGMA user_version=2",
+		"PRAGMA user_version=3",
 	};
 	size_t i;
 
@@ -271,6 +268,37 @@ static bool migrate_v1_to_v2(sqlite3 *conn)
 	}
 	return exec_simple(conn, "COMMIT") ||
 	       (exec_simple(conn, "ROLLBACK"), false);
+}
+
+/* v2 -> v3: drop the basename/parent/kind secondary indexes.
+ * No query in this codebase filters or orders by those columns
+ * (verified: all reads are by path, path-ordered listings, or
+ * full scans), so they were pure per-insert maintenance cost
+ * (~35% of bulk upsert time). The UNIQUE(path) index remains. */
+static bool migrate_v2_to_v3(sqlite3 *conn)
+{
+	static const char *const statements[] = {
+		"DROP INDEX IF EXISTS files_basename_idx",
+		"DROP INDEX IF EXISTS files_parent_idx",
+		"DROP INDEX IF EXISTS files_kind_idx",
+		"PRAGMA user_version=3",
+	};
+	size_t i;
+
+	if (!exec_simple(conn, "BEGIN IMMEDIATE")) {
+		return false;
+	}
+	for (i = 0; i < sizeof(statements) / sizeof(statements[0]); i++) {
+		if (!exec_simple(conn, statements[i])) {
+			exec_simple(conn, "ROLLBACK");
+			return false;
+		}
+	}
+	if (!exec_simple(conn, "COMMIT")) {
+		exec_simple(conn, "ROLLBACK");
+		return false;
+	}
+	return true;
 }
 
 static sqlite3 *open_sqlite(const char *path)
@@ -356,7 +384,7 @@ static bool recover_corrupt(launcher_database *db)
 	if (db->conn == NULL) {
 		return false;
 	}
-	if (!create_schema_v2(db->conn)) {
+	if (!create_schema_v3(db->conn)) {
 		sqlite3_close(db->conn);
 		db->conn = NULL;
 		return false;
@@ -428,10 +456,23 @@ launcher_database *launcher_database_open(const char *path)
 		}
 		return db;
 	}
+	if (version == 2) {
+		/* v2 database: drop unused secondary indexes. */
+		if (quick_ok(db->conn) && schema_matches_v2(db->conn) &&
+		    migrate_v2_to_v3(db->conn)) {
+			return db;
+		}
+		if (!recover_corrupt(db)) {
+			database_free(db);
+			return NULL;
+		}
+		return db;
+	}
 	if (version == 1) {
-		/* v1 database: migrate the changelog in place. */
+		/* v1 database: migrate changelog, then indexes. */
 		if (quick_ok(db->conn) && schema_matches_v1(db->conn) &&
 		    migrate_v1_to_v2(db->conn) &&
+		    migrate_v2_to_v3(db->conn) &&
 		    schema_matches_v2(db->conn)) {
 			return db;
 		}
@@ -449,7 +490,7 @@ launcher_database *launcher_database_open(const char *path)
 		}
 		return db;
 	}
-	if (!quick_ok(db->conn) || !create_schema_v2(db->conn)) {
+	if (!quick_ok(db->conn) || !create_schema_v3(db->conn)) {
 		if (!recover_corrupt(db)) {
 			database_free(db);
 			return NULL;
@@ -1273,6 +1314,61 @@ bool launcher_database_list(launcher_database *db,
 
 			row_to_record(stmt, &record);
 			callback(context, &record);
+		}
+	}
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db->mutex);
+	return ok;
+}
+
+bool launcher_database_list_after(launcher_database *db,
+				  const char *after_path, size_t limit,
+				  launcher_database_record_callback callback,
+				  void *context)
+{
+	sqlite3_stmt *stmt = NULL;
+	char sql[sizeof(select_columns) + 64];
+	bool ok = true;
+
+	if (db == NULL || db->conn == NULL || callback == NULL ||
+	    limit == 0 || limit > 1000000) {
+		return false;
+	}
+	pthread_mutex_lock(&db->mutex);
+	if (after_path != NULL) {
+		snprintf(sql, sizeof(sql),
+			 "%s WHERE path>?1 ORDER BY path LIMIT ?2",
+			 select_columns);
+	} else {
+		snprintf(sql, sizeof(sql), "%s ORDER BY path LIMIT ?1",
+			 select_columns);
+	}
+	if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		ok = false;
+	} else {
+		if (after_path != NULL) {
+			sqlite3_bind_text(stmt, 1, after_path, -1,
+					  SQLITE_TRANSIENT);
+			sqlite3_bind_int64(stmt, 2, (sqlite3_int64)limit);
+		} else {
+			sqlite3_bind_int64(stmt, 1, (sqlite3_int64)limit);
+		}
+		for (;;) {
+			int rc = sqlite3_step(stmt);
+
+			if (rc == SQLITE_DONE) {
+				break;
+			}
+			if (rc != SQLITE_ROW) {
+				ok = false;
+				break;
+			}
+			{
+				launcher_file_record record;
+
+				row_to_record(stmt, &record);
+				callback(context, &record);
+			}
 		}
 	}
 	sqlite3_finalize(stmt);

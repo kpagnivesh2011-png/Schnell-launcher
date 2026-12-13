@@ -21,7 +21,7 @@
  * API call, rollback on any failure). The database is opened in WAL
  * mode with synchronous=NORMAL and a busy timeout.
  *
- * Schema (user_version = 2; v1 databases migrate in place)
+ * Schema (user_version = 3; v1/v2 databases migrate in place)
  *
  *   files(
  *     id            INTEGER PRIMARY KEY,  -- stable row id, survives updates
@@ -36,8 +36,10 @@
  *     inode_number  INTEGER,
  *     indexed_at    INTEGER NOT NULL      -- unix ns of the indexing pass
  *   )
- *   indexes: UNIQUE(path) [implicit], files_basename_idx(basename),
- *            files_parent_idx(parent_path), files_kind_idx(kind)
+ *   indexes: UNIQUE(path) [implicit] only (the v1-era basename/
+ *            parent/kind secondary indexes were dropped in v3:
+ *            no query uses them and they cost ~35% of bulk
+ *            upsert time)
  *   changes(seq INTEGER PRIMARY KEY, path TEXT NOT NULL,
  *           deleted INTEGER NOT NULL)
  *            -- append-only change log (v2): every write transaction
@@ -58,10 +60,11 @@
  * the in-memory catalogue is derived from (§7.3).
  *
  * Initialisation, migration, recovery
- * - A missing/empty database is created at schema version 2.
+ * - A missing/empty database is created at schema version 3.
  * - user_version tracks the schema: opening runs the migration
- *   steps needed to reach the current version (0 -> 2 create,
- *   1 -> 2 add changelog/meta). Future migrations append here.
+ *   steps needed to reach the current version (0 -> 3 create,
+ *   1 -> 3 add changelog/meta + drop unused indexes,
+ *   2 -> 3 drop unused indexes). Future migrations append here.
  * - A database from a NEWER version is refused (NULL) untouched.
  * - Corruption (bad header, failed integrity check, or a schema
  *   that does not match its version) is recovered by renaming the
@@ -159,6 +162,16 @@ const char *launcher_database_path(const launcher_database *db);
 bool launcher_database_get(launcher_database *db, const char *path,
 			   launcher_database_record_callback callback,
 			   void *context);
+
+/* Invoke callback for up to `limit` rows with path > after_path
+ * (or from the start when after_path is NULL), ordered by path.
+ * Keyset pagination over the path index: successive pages with
+ * after_path = last path of the previous page visit each row
+ * once. Used for progressive catalogue loading at startup. */
+bool launcher_database_list_after(launcher_database *db,
+				  const char *after_path, size_t limit,
+				  launcher_database_record_callback callback,
+				  void *context);
 
 /* Invoke callback for every row, ordered by path (deterministic). */
 bool launcher_database_list(launcher_database *db,

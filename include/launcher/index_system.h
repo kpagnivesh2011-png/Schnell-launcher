@@ -149,6 +149,12 @@ bool launcher_index_system_lookup(launcher_index_system *system,
 void launcher_index_system_entry_info_clear(
 	launcher_index_system_entry_info *info);
 
+/* Keyset-paged row listing for progressive startup loading
+ * (see launcher_database_list_after). */
+bool launcher_index_system_list_after(
+	launcher_index_system *system, const char *after_path, size_t limit,
+	launcher_database_record_callback callback, void *context);
+
 /* Point-in-time status incl. live resource measurements. */
 bool launcher_index_system_get_status(launcher_index_system *system,
 				      launcher_index_system_status *out_status);

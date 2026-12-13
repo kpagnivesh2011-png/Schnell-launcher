@@ -830,6 +830,209 @@ static void test_raw_bad_version(const char *socket_path)
 	close(fd);
 }
 
+/* Progressive warm startup: a second service on a populated DB
+ * must answer queries while its catalogue is still paging in,
+ * session resets must gate delivery mid-load, and destroy must
+ * be prompt during initialization. */
+static bool writer_contains(const launcher_ipc_writer *writer,
+			    const char *needle)
+{
+	size_t needle_len = strlen(needle);
+	size_t i;
+
+	if (writer->data == NULL || writer->len < needle_len) {
+		return false;
+	}
+	for (i = 0; i + needle_len <= writer->len; i++) {
+		if (memcmp(writer->data + i, needle, needle_len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool poll_until_found(launcher_daemon_service *service,
+			     const char *needle, int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	while (now_ms() < deadline) {
+		launcher_ipc_writer body;
+		uint64_t generation = 0;
+		int rc;
+		bool found;
+
+		launcher_ipc_writer_init(&body);
+		rc = launcher_daemon_service_poll_results(service, &body,
+							  &generation);
+		found = rc == 1 && writer_contains(&body, needle);
+		launcher_ipc_writer_reset(&body);
+		if (found) {
+			return true;
+		}
+		{
+			struct timespec ts = {0, 5 * 1000 * 1000};
+
+			nanosleep(&ts, NULL);
+		}
+	}
+	return false;
+}
+
+static bool wait_candidate_count(launcher_daemon_service *service,
+				 size_t want, int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+
+	while (now_ms() < deadline) {
+		launcher_ipc_writer body;
+		uint64_t generation = 0;
+
+		/* Polling results is what applies prepared catalogue
+		 * deltas on this thread (no serve loop in the test). */
+		launcher_ipc_writer_init(&body);
+		(void)launcher_daemon_service_poll_results(service, &body,
+							   &generation);
+		launcher_ipc_writer_reset(&body);
+		if (launcher_daemon_service_candidate_count(service) >=
+		    want) {
+			return true;
+		}
+		{
+			struct timespec ts = {0, 5 * 1000 * 1000};
+
+			nanosleep(&ts, NULL);
+		}
+	}
+	return false;
+}
+
+static void test_progressive_startup(void)
+{
+	char root_template[] = "/tmp/opencode/launcher-prog-XXXXXX";
+	char *root = mkdtemp(root_template);
+	char *tree;
+	char *apps;
+	char *db_path;
+	const char *roots[1];
+	const char *app_dirs[1];
+	launcher_daemon_service_config config;
+	launcher_daemon_service *service;
+	int dir_i;
+	int file_i;
+
+	CHECK(root != NULL);
+	if (root == NULL) {
+		return;
+	}
+	root = launcher_strdup(root_template);
+	CHECK(root != NULL);
+	tree = path_join(root, "tree");
+	apps = path_join(root, "apps");
+	db_path = path_join(root, "index.sqlite");
+	CHECK(tree != NULL && apps != NULL && db_path != NULL);
+	CHECK(make_dirs(tree));
+	CHECK(make_dirs(apps));
+	{
+		char *applications = path_join(apps, "applications");
+
+		CHECK(applications != NULL && make_dirs(applications));
+		free(applications);
+	}
+	for (dir_i = 0; dir_i < 30; dir_i++) {
+		char dir_name[32];
+		char *dir_path;
+
+		snprintf(dir_name, sizeof(dir_name), "dir%02d", dir_i);
+		dir_path = path_join(tree, dir_name);
+		CHECK(dir_path != NULL && make_dirs(dir_path));
+		for (file_i = 0; file_i < 200; file_i++) {
+			char file_name[32];
+			char *file_path;
+
+			snprintf(file_name, sizeof(file_name),
+				 "file-%04d.txt", dir_i * 200 + file_i);
+			file_path = path_join(dir_path, file_name);
+			CHECK(file_path != NULL &&
+			      write_file(file_path, "x\n"));
+			free(file_path);
+		}
+		free(dir_path);
+	}
+	memset(&config, 0, sizeof(config));
+	config.db_path = db_path;
+	roots[0] = tree;
+	config.roots = roots;
+	config.root_count = 1;
+	app_dirs[0] = apps;
+	config.application_dirs = app_dirs;
+	config.application_dir_count = 1;
+
+	/* First (fresh) service: catalogue fills via scan+delta. */
+	service = launcher_daemon_service_create(&config);
+	CHECK(service != NULL);
+	if (service == NULL) {
+		remove_tree(root);
+		free(tree);
+		free(apps);
+		free(db_path);
+		free(root);
+		return;
+	}
+	CHECK(wait_candidate_count(service, 6000, 30000));
+	launcher_daemon_service_begin_session(service);
+	CHECK(launcher_daemon_service_query(service, 1, "file-5999"));
+	CHECK(poll_until_found(service, "file-5999", 10000));
+	launcher_daemon_service_destroy(service);
+	service = NULL;
+
+	/* Warm service: queryable while paging is still in flight,
+	 * session reset gates delivery, then full count arrives. */
+	service = launcher_daemon_service_create(&config);
+	CHECK(service != NULL);
+	if (service != NULL) {
+		launcher_ipc_writer body;
+		uint64_t generation = 0;
+
+		launcher_daemon_service_begin_session(service);
+		CHECK(launcher_daemon_service_query(service, 1,
+						    "file-5999"));
+		launcher_daemon_service_end_session(service);
+		launcher_ipc_writer_init(&body);
+		CHECK(launcher_daemon_service_poll_results(service, &body,
+							   &generation) == 0);
+		launcher_ipc_writer_reset(&body);
+		CHECK(!launcher_daemon_service_query(service, 2,
+						     "file-0001"));
+		launcher_daemon_service_begin_session(service);
+		CHECK(launcher_daemon_service_query(service, 2,
+						    "file-5999"));
+		CHECK(poll_until_found(service, "file-5999", 20000));
+		CHECK(wait_candidate_count(service, 6000, 20000));
+		launcher_daemon_service_destroy(service);
+		service = NULL;
+	}
+
+	/* Destroy during initialization is prompt. */
+	{
+		int64_t started = now_ms();
+		launcher_daemon_service *late =
+			launcher_daemon_service_create(&config);
+
+		CHECK(late != NULL);
+		if (late != NULL) {
+			launcher_daemon_service_destroy(late);
+			CHECK(now_ms() - started < 15000);
+		}
+	}
+
+	remove_tree(root);
+	free(tree);
+	free(apps);
+	free(db_path);
+	free(root);
+}
+
 int main(void)
 {
 	char tmp_template[] = "/tmp/opencode/launcher-ipc-XXXXXX";
@@ -1176,6 +1379,8 @@ int main(void)
 	}
 	phase_stop(&ph);
 	fixture_free(&ph);
+
+	test_progressive_startup();
 
 	remove_tree(tmp_root);
 	free(tree_file);

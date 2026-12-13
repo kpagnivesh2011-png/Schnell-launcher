@@ -35,6 +35,7 @@
 extern char **environ;
 
 #define SERVICE_MAX_RESULTS LAUNCHER_DEFAULT_VISIBLE_RESULTS
+#define SERVICE_PENDING_DEPTH 4 /* pipelined catalogue deltas */
 
 typedef struct {
 	launcher_result_type type;
@@ -58,8 +59,10 @@ typedef struct {
 	uint64_t id;
 	launcher_result_type type;
 	char *text;     /* owned: full path */
-	char *title;    /* owned: basename */
-	char *subtitle; /* owned: full path */
+	char *title;    /* owned copy, or borrowed into text */
+	char *subtitle; /* owned copy, or borrowed (== text) */
+	bool title_owned;
+	bool subtitle_owned;
 } pending_upsert_entry;
 
 struct launcher_daemon_service {
@@ -98,18 +101,29 @@ struct launcher_daemon_service {
 	 * serving thread; the serving thread applies it between
 	 * searches. mirror/last_rev are owned by the sync thread
 	 * (after initial load); pending fields are handed over via
-	 * sync_mutex + pending_delta. */
+	 * sync_mutex + the pending ring. */
 	mirrored_entry *mirror;
 	size_t mirror_len;
 	size_t mirror_cap;
-	uint64_t last_rev;     /* DB rev the mirror reflects */
-	uint64_t pending_rev;  /* rev the pending delta lands on */
-	uint64_t applied_rev;  /* rev applied to the engine */
-	bool pending_delta;
-	uint64_t *pending_removals;
-	size_t pending_remove_count;
-	pending_upsert_entry *pending_upserts;
-	size_t pending_upsert_count;
+	uint64_t last_rev;    /* DB rev the mirror reflects */
+	uint64_t applied_rev; /* rev applied to the engine */
+	/* Pipelined pending deltas (ring, sync -> serve handover):
+	 * the sync thread may prepare ahead while the serving
+	 * thread applies, so page builds overlap engine applies. */
+	struct {
+		uint64_t *removals;
+		size_t remove_count;
+		pending_upsert_entry *upserts;
+		size_t upsert_count;
+		uint64_t rev;
+	} pending_slots[SERVICE_PENDING_DEPTH];
+	size_t pending_head;
+	size_t pending_tail;
+	size_t pending_depth;
+	bool initial_loading; /* sync thread: paging the warm DB */
+	char *initial_cursor; /* sync thread: last paged path */
+	bool force_snapshot;  /* sync thread: rebuild via merge */
+	bool index_started;   /* sync thread: coordinator started */
 
 	pthread_mutex_t sync_mutex;
 	pthread_cond_t sync_cond;
@@ -449,24 +463,36 @@ static void pending_arrays_free(uint64_t *removals,
 
 	for (i = 0; i < upsert_count; i++) {
 		free(upserts[i].text);
-		free(upserts[i].title);
-		free(upserts[i].subtitle);
+		if (upserts[i].title_owned) {
+			free(upserts[i].title);
+		}
+		if (upserts[i].subtitle_owned) {
+			free(upserts[i].subtitle);
+		}
 	}
 	free(upserts);
 	free(removals);
 }
 
-/* Free the service's stored pending delta (serving thread after a
- * successful apply, or destroy after the sync thread joined). */
+/* Free every queued pending delta (destroy after the sync
+ * thread joined; the serving thread frees slots it applies). */
 static void pending_delta_clear(launcher_daemon_service *service)
 {
-	pending_arrays_free(service->pending_removals,
-			    service->pending_upserts,
-			    service->pending_upsert_count);
-	service->pending_removals = NULL;
-	service->pending_remove_count = 0;
-	service->pending_upserts = NULL;
-	service->pending_upsert_count = 0;
+	size_t i;
+
+	for (i = 0; i < service->pending_depth; i++) {
+		size_t slot = (service->pending_head + i) %
+			      SERVICE_PENDING_DEPTH;
+
+		pending_arrays_free(service->pending_slots[slot].removals,
+				    service->pending_slots[slot].upserts,
+				    service->pending_slots[slot].upsert_count);
+		service->pending_slots[slot].removals = NULL;
+		service->pending_slots[slot].upserts = NULL;
+	}
+	service->pending_head = 0;
+	service->pending_tail = 0;
+	service->pending_depth = 0;
 }
 
 static bool mirror_find_id(const launcher_daemon_service *service,
@@ -579,6 +605,8 @@ static bool append_pending_upsert(pending_upsert_entry **arr, size_t *len,
 	entry->text = launcher_strdup(text);
 	entry->title = launcher_strdup(title);
 	entry->subtitle = launcher_strdup(subtitle);
+	entry->title_owned = true;
+	entry->subtitle_owned = true;
 	if (entry->text == NULL || entry->title == NULL ||
 	    entry->subtitle == NULL) {
 		free(entry->text);
@@ -587,6 +615,40 @@ static bool append_pending_upsert(pending_upsert_entry **arr, size_t *len,
 		memset(entry, 0, sizeof(*entry));
 		return false;
 	}
+	(*len)++;
+	return true;
+}
+
+/* Append an upsert stealing an owned path allocation: title
+ * (basename pointer) and subtitle alias the text allocation, so
+ * no extra copies are made. Takes ownership only on success. */
+static bool append_pending_upsert_stolen(pending_upsert_entry **arr,
+					 size_t *len, size_t *cap, uint64_t id,
+					 launcher_result_type type,
+					 char *text)
+{
+	pending_upsert_entry *entry;
+
+	if (*len == *cap) {
+		size_t capacity = *cap != 0 ? *cap * 2 : 16;
+		pending_upsert_entry *grown =
+			realloc(*arr, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			return false;
+		}
+		*arr = grown;
+		*cap = capacity;
+	}
+	entry = &(*arr)[*len];
+	memset(entry, 0, sizeof(*entry));
+	entry->id = id;
+	entry->type = type;
+	entry->text = text;
+	entry->title = (char *)path_basename(text);
+	entry->subtitle = text;
+	entry->title_owned = false;
+	entry->subtitle_owned = false;
 	(*len)++;
 	return true;
 }
@@ -781,8 +843,10 @@ static bool build_pending_from_overlay(
 	return true;
 }
 
-/* Store a prepared delta (sync thread). Takes ownership of the
- * arrays (or frees them when there is nothing to apply). */
+/* Store a prepared delta (sync thread) into the pending ring.
+ * Takes ownership of the arrays (or frees them when there is
+ * nothing to apply). Blocks only if the ring is full (the sync
+ * thread normally waits for a free slot before preparing). */
 static void store_pending_delta(launcher_daemon_service *service,
 				uint64_t *removals, size_t remove_count,
 				pending_upsert_entry *upserts,
@@ -792,21 +856,37 @@ static void store_pending_delta(launcher_daemon_service *service,
 
 	service->last_rev = rev;
 	pthread_mutex_lock(&service->sync_mutex);
-	service->pending_removals = removals;
-	service->pending_remove_count = remove_count;
-	service->pending_upserts = upserts;
-	service->pending_upsert_count = upsert_count;
-	service->pending_rev = rev;
-	service->pending_delta = has_ops;
 	if (!has_ops) {
-		service->applied_rev = rev;
+		if (rev > service->applied_rev) {
+			service->applied_rev = rev;
+		}
+		pthread_mutex_unlock(&service->sync_mutex);
+		pending_arrays_free(removals, upserts, upsert_count);
+		return;
+	}
+	while (service->pending_depth >= SERVICE_PENDING_DEPTH &&
+	       !service->sync_stopping) {
+		pthread_cond_wait(&service->sync_cond, &service->sync_mutex);
+	}
+	if (service->sync_stopping) {
+		pthread_mutex_unlock(&service->sync_mutex);
+		pending_arrays_free(removals, upserts, upsert_count);
+		return;
+	}
+	{
+		size_t slot = service->pending_tail;
+
+		service->pending_slots[slot].removals = removals;
+		service->pending_slots[slot].remove_count = remove_count;
+		service->pending_slots[slot].upserts = upserts;
+		service->pending_slots[slot].upsert_count = upsert_count;
+		service->pending_slots[slot].rev = rev;
+		service->pending_tail =
+			(slot + 1) % SERVICE_PENDING_DEPTH;
+		service->pending_depth++;
 	}
 	pthread_mutex_unlock(&service->sync_mutex);
-	if (has_ops) {
-		signal_catalogue_notify(service);
-	} else {
-		pending_arrays_free(removals, upserts, upsert_count);
-	}
+	signal_catalogue_notify(service);
 }
 
 /* ---------------- changelog collection ---------------- */
@@ -1040,20 +1120,27 @@ static bool prepare_snapshot_delta(launcher_daemon_service *service)
 			new_len++;
 			if (current->id != entry->id) {
 				ok = append_u64(&removals, &remove_count,
-						&remove_cap, current->id) &&
-				     append_pending_upsert(
-					     &upserts, &upsert_count,
-					     &upsert_cap, entry->id,
-					     result_type_for_kind(entry->kind),
-					     entry->path, entry->basename,
-					     entry->path);
+						&remove_cap, current->id);
+				if (ok) {
+					ok = append_pending_upsert_stolen(
+						&upserts, &upsert_count,
+						&upsert_cap, entry->id,
+						result_type_for_kind(
+							entry->kind),
+						entry->path);
+				}
+				if (ok) {
+					entry->path = NULL; /* stolen */
+				}
 			} else if (current->kind != entry->kind) {
-				ok = append_pending_upsert(
+				ok = append_pending_upsert_stolen(
 					&upserts, &upsert_count, &upsert_cap,
 					entry->id,
 					result_type_for_kind(entry->kind),
-					entry->path, entry->basename,
 					entry->path);
+				if (ok) {
+					entry->path = NULL; /* stolen */
+				}
 			}
 			i++;
 			j++;
@@ -1086,10 +1173,13 @@ static bool prepare_snapshot_delta(launcher_daemon_service *service)
 				break;
 			}
 			new_len++;
-			ok = append_pending_upsert(
+			ok = append_pending_upsert_stolen(
 				&upserts, &upsert_count, &upsert_cap, entry->id,
-				result_type_for_kind(entry->kind), entry->path,
-				entry->basename, entry->path);
+				result_type_for_kind(entry->kind),
+				entry->path);
+			if (ok) {
+				entry->path = NULL; /* stolen */
+			}
 			j++;
 		}
 	}
@@ -1115,6 +1205,162 @@ static bool prepare_snapshot_delta(launcher_daemon_service *service)
 
 #define CATALOGUE_SNAPSHOT_THRESHOLD 1024
 
+/* ---------------- progressive initial load ----------------
+ * Pages the warm DB in path order on the sync thread. Each page
+ * becomes a pending delta (the same handover as incremental
+ * updates), so the serve thread applies it between searches and
+ * re-runs the current query: results grow progressively while
+ * the apps-only catalogue serves immediately. Rows changed by
+ * the coordinator during paging arrive again via the changelog
+ * (baseline rev taken before the coordinator starts), and any
+ * paging failure falls back to the snapshot merge. */
+
+typedef struct {
+	mirrored_entry *items;
+	size_t len;
+	size_t cap;
+	bool failed;
+} page_capture;
+
+static void capture_page(void *context, const launcher_file_record *record)
+{
+	page_capture *capture = context;
+	mirrored_entry *slot;
+
+	if (capture->failed || record->path == NULL) {
+		capture->failed = true;
+		return;
+	}
+	if (capture->len == capture->cap) {
+		size_t capacity = capture->cap != 0 ? capture->cap * 2 : 1024;
+		mirrored_entry *grown =
+			realloc(capture->items, capacity * sizeof(*grown));
+
+		if (grown == NULL) {
+			capture->failed = true;
+			return;
+		}
+		capture->items = grown;
+		capture->cap = capacity;
+	}
+	slot = &capture->items[capture->len];
+	slot->id = record->id;
+	slot->path = launcher_strdup(record->path);
+	slot->kind = record->kind;
+	if (slot->path == NULL) {
+		capture->failed = true;
+		return;
+	}
+	capture->len++;
+}
+
+#define INITIAL_PAGE_SIZE 8192
+
+static void initial_load_step(launcher_daemon_service *service)
+{
+	page_capture page;
+	pending_upsert_entry *upserts = NULL;
+	size_t upsert_count = 0;
+	size_t upsert_cap = 0;
+	char *cursor = NULL;
+	size_t saved_mirror_len = 0;
+	size_t i;
+	bool ok = true;
+
+	memset(&page, 0, sizeof(page));
+	ok = launcher_index_system_list_after(service->index_system,
+					      service->initial_cursor,
+					      INITIAL_PAGE_SIZE, capture_page,
+					      &page) &&
+	     !page.failed;
+	if (!ok) {
+		mirrored_array_free(page.items, page.len);
+		service->force_snapshot = true;
+		service->initial_loading = false;
+		free(service->initial_cursor);
+		service->initial_cursor = NULL;
+		return;
+	}
+	if (page.len == 0) {
+		mirrored_array_free(page.items, 0);
+		service->initial_loading = false;
+		free(service->initial_cursor);
+		service->initial_cursor = NULL;
+		pthread_mutex_lock(&service->sync_mutex);
+		service->sync_wakeup = true;
+		pthread_mutex_unlock(&service->sync_mutex);
+		return;
+	}
+	cursor = launcher_strdup(page.items[page.len - 1].path);
+	saved_mirror_len = service->mirror_len;
+	if (cursor == NULL) {
+		ok = false;
+	}
+	if (ok) {
+		/* Preallocate the pending array so the steal loop
+		 * below cannot fail after ownership moves. */
+		upserts = calloc(page.len, sizeof(*upserts));
+		if (upserts == NULL) {
+			ok = false;
+		} else {
+			upsert_cap = page.len;
+		}
+	}
+	if (ok) {
+		ok = mirror_reserve(service, page.len);
+	}
+	if (ok) {
+		for (i = 0; i < page.len; i++) {
+			mirrored_entry *slot =
+				&service->mirror[service->mirror_len];
+
+			slot->id = page.items[i].id;
+			slot->path = launcher_strdup(page.items[i].path);
+			slot->kind = page.items[i].kind;
+			if (slot->path == NULL) {
+				ok = false;
+				break;
+			}
+			service->mirror_len++;
+		}
+	}
+	if (ok) {
+		for (i = 0; i < page.len; i++) {
+			ok = append_pending_upsert_stolen(
+				&upserts, &upsert_count, &upsert_cap,
+				page.items[i].id,
+				result_type_for_kind(page.items[i].kind),
+				page.items[i].path);
+			if (!ok) {
+				break;
+			}
+			page.items[i].path = NULL; /* stolen */
+		}
+	}
+	if (!ok) {
+		/* Roll the mirror back to the pre-page state so the
+		 * mirror == engine + pending invariant survives for
+		 * the snapshot-merge recovery. */
+		while (service->mirror_len > saved_mirror_len) {
+			service->mirror_len--;
+			free(service->mirror[service->mirror_len].path);
+		}
+		pending_arrays_free(NULL, upserts, upsert_count);
+		mirrored_array_free(page.items, page.len);
+		free(cursor);
+		service->force_snapshot = true;
+		service->initial_loading = false;
+		free(service->initial_cursor);
+		service->initial_cursor = NULL;
+		return;
+	}
+	store_pending_delta(service, NULL, 0, upserts, upsert_count,
+			    service->last_rev);
+	mirrored_array_free(page.items, page.len);
+	free(service->initial_cursor);
+	service->initial_cursor = cursor;
+}
+
 static void prepare_catalogue_delta(launcher_daemon_service *service)
 {
 	uint64_t applied;
@@ -1128,6 +1374,11 @@ static void prepare_catalogue_delta(launcher_daemon_service *service)
 	if (applied > 0) {
 		(void)launcher_index_system_prune_changes(
 			service->index_system, applied);
+	}
+	if (service->force_snapshot) {
+		service->force_snapshot = false;
+		(void)prepare_snapshot_delta(service);
+		return;
 	}
 	if (!launcher_index_system_current_revision(service->index_system,
 						    &current)) {
@@ -1175,12 +1426,12 @@ static void *catalogue_thread_main(void *arg)
 		if (service->sync_stopping) {
 			break;
 		}
-		if (service->pending_delta) {
+		if (service->pending_depth >= SERVICE_PENDING_DEPTH) {
 			pthread_cond_wait(&service->sync_cond,
 					  &service->sync_mutex);
 			continue;
 		}
-		if (!service->sync_wakeup) {
+		if (!service->sync_wakeup && !service->initial_loading) {
 			struct timespec deadline;
 			int rc;
 
@@ -1205,7 +1456,24 @@ static void *catalogue_thread_main(void *arg)
 		}
 		service->sync_wakeup = false;
 		pthread_mutex_unlock(&service->sync_mutex);
-		prepare_catalogue_delta(service);
+		if (service->initial_loading) {
+			initial_load_step(service);
+		} else {
+			prepare_catalogue_delta(service);
+		}
+		/* Start the index coordinator only after the initial
+		 * paging pass: its reconcile scan/list would otherwise
+		 * contend for CPU and the DB mutex throughout loading.
+		 * Changes during the window are caught by the
+		 * coordinator's reconcile merge when it starts. */
+		if (!service->initial_loading && !service->index_started) {
+			service->index_started = true;
+			if (!launcher_index_system_start(
+				    service->index_system)) {
+				LAUNCHER_LOG_ERROR("daemon: index start "
+						   "failed");
+			}
+		}
 		pthread_mutex_lock(&service->sync_mutex);
 	}
 	pthread_mutex_unlock(&service->sync_mutex);
@@ -1223,92 +1491,6 @@ static void sync_thread_stop(launcher_daemon_service *service)
 	pthread_mutex_unlock(&service->sync_mutex);
 	pthread_join(service->sync_thread, NULL);
 	service->sync_started = false;
-}
-
-/* Initial catalogue load (service_create only): snapshot the DB
- * once, register files (stable DB row ids) and applications,
- * and baseline the mirror + changelog revision. Later updates
- * flow through the background delta synchronisation above. */
-static bool load_initial_catalogue(launcher_daemon_service *service)
-{
-	launcher_array entries = {0};
-	launcher_candidate *specs = NULL;
-	uint64_t rev_before = 0;
-	bool have_rev = launcher_index_system_current_revision(
-		service->index_system, &rev_before);
-	size_t i;
-	bool ok = false;
-
-	if (!launcher_index_system_snapshot(service->index_system, &entries)) {
-		return false;
-	}
-	if (entries.len > 0) {
-		launcher_index_entry *items = entries.data;
-		bool registered;
-
-		specs = calloc(entries.len, sizeof(*specs));
-		if (specs == NULL) {
-			goto out;
-		}
-		for (i = 0; i < entries.len; i++) {
-			specs[i].id = items[i].id;
-			specs[i].text = items[i].path;
-			specs[i].title = items[i].basename;
-			specs[i].subtitle = items[i].path;
-			specs[i].type = result_type_for_kind(items[i].kind);
-		}
-		registered = launcher_search_register_collection(
-			service->engine, specs, entries.len);
-		free(specs);
-		specs = NULL;
-		if (!registered) {
-			goto out;
-		}
-	}
-	launcher_applications_register_into_engine(service->apps,
-						  service->engine);
-	/* Mirror for delta synchronisation (sync thread owns it
-	 * from here on; the thread starts after this load). */
-	if (!mirror_reserve(service, entries.len)) {
-		goto out;
-	}
-	{
-		launcher_index_entry *items = entries.data;
-
-		for (i = 0; i < entries.len; i++) {
-			mirrored_entry *slot =
-				&service->mirror[service->mirror_len];
-
-			slot->id = items[i].id;
-			slot->path = launcher_strdup(items[i].path);
-			slot->kind = items[i].kind;
-			if (slot->path == NULL) {
-				goto out;
-			}
-			service->mirror_len++;
-		}
-	}
-	service->loaded_generation = launcher_index_system_snapshot_generation(
-		service->index_system);
-	service->has_loaded_generation = true;
-	if (have_rev) {
-		service->last_rev = rev_before;
-		service->applied_rev = rev_before;
-		(void)launcher_index_system_prune_changes(
-			service->index_system, rev_before);
-	}
-	ok = true;
-out:
-	free(specs);
-	{
-		size_t loaded = entries.len;
-
-		launcher_scan_results_free(&entries);
-		if (ok && loaded > 4096) {
-			malloc_trim(0); /* drop the snapshot transient */
-		}
-	}
-	return ok;
 }
 
 /* ---------------- lifecycle ---------------- */
@@ -1441,19 +1623,34 @@ launcher_daemon_service *launcher_daemon_service_create(
 		LAUNCHER_LOG_ERROR("daemon: search engine start failed");
 		goto fail;
 	}
-	if (!load_initial_catalogue(service)) {
-		LAUNCHER_LOG_ERROR("daemon: initial candidate load failed");
-		goto fail;
+	/* Apps are searchable immediately; the file catalogue streams
+	 * in progressively on the sync thread (see initial_load_step),
+	 * so create returns without waiting for a full snapshot. The
+	 * changelog baseline is taken before the coordinator starts,
+	 * so every later DB change is replayed as a delta. */
+	launcher_applications_register_into_engine(service->apps,
+						  service->engine);
+	{
+		uint64_t rev_before = 0;
+
+		if (launcher_index_system_current_revision(
+			    service->index_system, &rev_before)) {
+			service->last_rev = rev_before;
+			service->applied_rev = rev_before;
+			(void)launcher_index_system_prune_changes(
+				service->index_system, rev_before);
+		}
 	}
+	service->loaded_generation =
+		launcher_index_system_snapshot_generation(
+			service->index_system);
+	service->has_loaded_generation = true;
+	service->initial_loading = true;
 	service->sync_started =
 		pthread_create(&service->sync_thread, NULL,
 			       catalogue_thread_main, service) == 0;
 	if (!service->sync_started) {
 		LAUNCHER_LOG_ERROR("daemon: catalogue thread start failed");
-		goto fail;
-	}
-	if (!launcher_index_system_start(service->index_system)) {
-		LAUNCHER_LOG_ERROR("daemon: index start failed");
 		goto fail;
 	}
 	LAUNCHER_LOG_INFO("daemon: ready (db=%s, applications=%zu, "
@@ -1478,6 +1675,7 @@ void launcher_daemon_service_destroy(launcher_daemon_service *service)
 	launcher_applications_destroy(service->apps);
 	launcher_index_system_destroy(service->index_system);
 	pending_delta_clear(service);
+	free(service->initial_cursor);
 	mirrored_array_free(service->mirror, service->mirror_len);
 	cache_clear(service);
 	free(service->current_query);
@@ -1577,71 +1775,86 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 /* Apply a prepared catalogue delta between searches. The
  * expensive preparation already happened on the sync thread;
  * this only hands small borrowed-string specs to the engine
- * (which copies them) and re-runs the current query. Returns
- * false while the engine is scanning (retry on next wakeup:
- * the engine's publish eventfd wakes the serve loop). */
-static bool apply_pending_delta(launcher_daemon_service *service)
+ * (which copies them) and re-runs the current query once after
+ * draining the queue. While the engine is scanning, the head
+ * delta is retained and retried on the next wakeup (the engine's
+ * publish eventfd wakes the serve loop). */
+static void apply_pending_delta(launcher_daemon_service *service)
 {
-	uint64_t *removals;
-	size_t remove_count;
-	pending_upsert_entry *upserts;
-	size_t upsert_count;
-	uint64_t rev;
-	launcher_candidate *specs = NULL;
-	bool ok;
-	size_t i;
+	bool applied_any = false;
 
-	pthread_mutex_lock(&service->sync_mutex);
-	if (!service->pending_delta) {
+	for (;;) {
+		uint64_t *removals;
+		size_t remove_count;
+		pending_upsert_entry *upserts;
+		size_t upsert_count;
+		uint64_t rev;
+		launcher_candidate *specs = NULL;
+		bool ok;
+		size_t i;
+
+		pthread_mutex_lock(&service->sync_mutex);
+		if (service->pending_depth == 0) {
+			pthread_mutex_unlock(&service->sync_mutex);
+			break;
+		}
+		{
+			size_t slot = service->pending_head;
+
+			removals = service->pending_slots[slot].removals;
+			remove_count =
+				service->pending_slots[slot].remove_count;
+			upserts = service->pending_slots[slot].upserts;
+			upsert_count =
+				service->pending_slots[slot].upsert_count;
+			rev = service->pending_slots[slot].rev;
+		}
 		pthread_mutex_unlock(&service->sync_mutex);
-		return true;
-	}
-	removals = service->pending_removals;
-	remove_count = service->pending_remove_count;
-	upserts = service->pending_upserts;
-	upsert_count = service->pending_upsert_count;
-	rev = service->pending_rev;
-	pthread_mutex_unlock(&service->sync_mutex);
 
-	if (upsert_count > 0) {
-		specs = calloc(upsert_count, sizeof(*specs));
-		if (specs == NULL) {
-			return false;
+		if (upsert_count > 0) {
+			specs = calloc(upsert_count, sizeof(*specs));
+			if (specs == NULL) {
+				break; /* retried on the next wakeup */
+			}
+			for (i = 0; i < upsert_count; i++) {
+				specs[i].id = upserts[i].id;
+				specs[i].text = upserts[i].text;
+				specs[i].title = upserts[i].title;
+				specs[i].subtitle = upserts[i].subtitle;
+				specs[i].type = upserts[i].type;
+			}
 		}
-		for (i = 0; i < upsert_count; i++) {
-			specs[i].id = upserts[i].id;
-			specs[i].text = upserts[i].text;
-			specs[i].title = upserts[i].title;
-			specs[i].subtitle = upserts[i].subtitle;
-			specs[i].type = upserts[i].type;
+		ok = launcher_search_apply_catalogue_delta(
+			service->engine, removals, remove_count, specs,
+			upsert_count);
+		free(specs);
+		if (!ok) {
+			break; /* engine busy: head delta retained */
 		}
+		pending_arrays_free(removals, upserts, upsert_count);
+		if (upsert_count > 4096) {
+			malloc_trim(0);
+		}
+		pthread_mutex_lock(&service->sync_mutex);
+		service->pending_head =
+			(service->pending_head + 1) % SERVICE_PENDING_DEPTH;
+		service->pending_depth--;
+		if (rev > service->applied_rev) {
+			service->applied_rev = rev;
+		}
+		pthread_cond_broadcast(&service->sync_cond);
+		pthread_mutex_unlock(&service->sync_mutex);
+		applied_any = true;
 	}
-	ok = launcher_search_apply_catalogue_delta(service->engine, removals,
-						   remove_count, specs,
-						   upsert_count);
-	free(specs);
-	if (!ok) {
-		return false; /* engine busy: pending delta retained */
-	}
-	pending_delta_clear(service);
-	if (upsert_count > 4096) {
-		malloc_trim(0);
-	}
-	pthread_mutex_lock(&service->sync_mutex);
-	service->pending_delta = false;
-	service->applied_rev = rev;
-	pthread_cond_broadcast(&service->sync_cond);
-	pthread_mutex_unlock(&service->sync_mutex);
-	if (service->has_current_query) {
-		uint64_t fresh = launcher_search_submit(service->engine,
-							service->current_query);
+	if (applied_any && service->has_current_query) {
+		uint64_t fresh = launcher_search_submit(
+			service->engine, service->current_query);
 
 		if (fresh != 0) {
 			service->latest_engine_generation = fresh;
 			service->sent_engine_generation = 0;
 		}
 	}
-	return true;
 }
 
 int launcher_daemon_service_poll_results(launcher_daemon_service *service,

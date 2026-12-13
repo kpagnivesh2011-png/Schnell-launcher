@@ -211,14 +211,14 @@ static void test_crud_and_restart(const char *root, const char *db_path)
 	if (db == NULL) {
 		return;
 	}
-	CHECK(launcher_database_schema_version(db) == 2);
+	CHECK(launcher_database_schema_version(db) == 3);
 	CHECK(!launcher_database_recovered_corruption(db));
 	CHECK(launcher_database_integrity_check(db));
 	CHECK(launcher_database_count(db, &count) && count == 0);
 	CHECK(raw_schema_has(db_path, "files"));
-	CHECK(raw_schema_has(db_path, "files_basename_idx"));
-	CHECK(raw_schema_has(db_path, "files_parent_idx"));
-	CHECK(raw_schema_has(db_path, "files_kind_idx"));
+	CHECK(!raw_schema_has(db_path, "files_basename_idx")); /* dropped in v3 */
+	CHECK(!raw_schema_has(db_path, "files_parent_idx")); /* dropped in v3 */
+	CHECK(!raw_schema_has(db_path, "files_kind_idx")); /* dropped in v3 */
 
 	/* batch insert */
 	CHECK(launcher_database_upsert_many(db, base_records, 3));
@@ -396,7 +396,7 @@ static void test_corruption_recovery(const char *db_path)
 		return;
 	}
 	CHECK(launcher_database_recovered_corruption(db));
-	CHECK(launcher_database_schema_version(db) == 2);
+	CHECK(launcher_database_schema_version(db) == 3);
 	CHECK(launcher_database_integrity_check(db));
 	CHECK(launcher_database_count(db, &count) && count == 0);
 	launcher_database_close(db);
@@ -569,7 +569,7 @@ static void test_changelog_and_migration(const char *root)
 	if (db != NULL) {
 		struct captured cap;
 
-		CHECK(launcher_database_schema_version(db) == 2);
+		CHECK(launcher_database_schema_version(db) == 3);
 		CHECK(!launcher_database_recovered_corruption(db));
 		CHECK(launcher_database_count(db, &count) && count == 1);
 		CHECK(get_one(db, "/old/a.txt", &cap));

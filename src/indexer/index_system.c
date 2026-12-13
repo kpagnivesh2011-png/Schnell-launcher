@@ -220,97 +220,6 @@ static void bump_generation(launcher_index_system *system)
 	}
 }
 
-struct path_capture {
-	launcher_array paths; /* of char * */
-	bool failed;
-};
-
-static void capture_path(void *ctx, const launcher_file_record *record)
-{
-	struct path_capture *capture = ctx;
-	char *copy = launcher_strdup(record->path != NULL ? record->path : "");
-
-	if (copy == NULL || !launcher_array_push(&capture->paths, &copy)) {
-		free(copy);
-		capture->failed = true;
-	}
-}
-
-/* Delete DB rows whose paths are absent from a completed scan.
- * *out_deleted (may be NULL) receives the stale row count. */
-static bool delete_stale(launcher_index_system *system,
-			 const launcher_array *scanned,
-			 size_t *out_deleted)
-{
-	struct path_capture db_paths;
-	char **stale = NULL;
-	size_t stale_count = 0;
-	size_t stale_cap = 0;
-	size_t db_index = 0;
-	size_t scan_index = 0;
-	bool ok = true;
-
-	memset(&db_paths, 0, sizeof(db_paths));
-	if (!launcher_array_init(&db_paths.paths, sizeof(char *)) ||
-	    !launcher_database_list(system->db, capture_path, &db_paths) ||
-	    db_paths.failed) {
-		ok = false;
-		goto out;
-	}
-	while (db_index < db_paths.paths.len) {
-		char *db_path = ((char **)db_paths.paths.data)[db_index];
-		const char *scan_path = NULL;
-		int cmp;
-
-		if (scan_index < scanned->len) {
-			const launcher_index_entry *entry =
-				&((const launcher_index_entry *)scanned->data)[scan_index];
-
-			scan_path = entry->path;
-		}
-		cmp = scan_path != NULL ? strcmp(db_path, scan_path) : 1;
-		if (cmp == 0) {
-			db_index++;
-			scan_index++;
-		} else if (scan_path == NULL || cmp < 0) {
-			if (stale_count == stale_cap) {
-				size_t new_cap = stale_cap != 0 ? stale_cap * 2 : 64;
-				char **grown = realloc(stale,
-						      new_cap * sizeof(*grown));
-
-				if (grown == NULL) {
-					ok = false;
-					break;
-				}
-				stale = grown;
-				stale_cap = new_cap;
-			}
-			stale[stale_count++] = db_path;
-			db_index++;
-		} else {
-			scan_index++;
-		}
-	}
-	if (ok && stale_count > 0) {
-		ok = launcher_database_delete_many(
-			system->db, (const char *const *)stale, stale_count);
-	}
-	if (out_deleted != NULL) {
-		*out_deleted = ok ? stale_count : 0;
-	}
-out:
-	free(stale);
-	if (db_paths.paths.elem_size != 0) {
-		size_t i;
-
-		for (i = 0; i < db_paths.paths.len; i++) {
-			free(((char **)db_paths.paths.data)[i]);
-		}
-		launcher_array_deinit(&db_paths.paths);
-	}
-	return ok;
-}
-
 /* Lite DB row for the reconcile merge (path-sorted both sides). */
 typedef struct {
 	char *path; /* owned */
@@ -362,24 +271,31 @@ static void db_rows_free(launcher_array *rows)
 }
 
 /*
- * Upsert only scanned entries that are new or whose metadata
- * changed vs the DB (warm-start reconciliation: an unchanged
- * 100k tree costs a scan + merge, not a 100k-row rewrite).
- * Both lists are path-sorted. Stale-row deletion stays with
- * delete_stale(). *out_changed receives the upsert count.
+ * Reconcile a completed scan against the DB in ONE sorted pass:
+ * upsert only new/changed entries, and (when allow_delete, i.e.
+ * no scan root failed) delete DB-only rows collected along the
+ * way. Previously this listed the whole DB twice (merge, then
+ * delete_stale). *out_changed / *out_deleted receive counts.
  */
 static bool upsert_changed_entries(launcher_index_system *system,
 				   const launcher_array *scanned,
-				   size_t *out_changed)
+				   bool allow_delete, size_t *out_changed,
+				   size_t *out_deleted)
 {
 	struct db_row_capture capture;
 	launcher_array changed = {0};
+	char **stale = NULL;
+	size_t stale_count = 0;
+	size_t stale_cap = 0;
 	size_t db_index = 0;
 	size_t scan_index = 0;
 	bool ok = true;
 
 	if (out_changed != NULL) {
 		*out_changed = 0;
+	}
+	if (out_deleted != NULL) {
+		*out_deleted = 0;
 	}
 	memset(&capture, 0, sizeof(capture));
 	if (!launcher_array_init(&capture.rows, sizeof(db_row_lite)) ||
@@ -409,6 +325,31 @@ static bool upsert_changed_entries(launcher_index_system *system,
 			cmp = 1; /* scan-only entry: new */
 		}
 		if (cmp < 0) {
+			if (allow_delete) {
+				char *copy = launcher_strdup(db_row->path);
+
+				if (copy == NULL) {
+					ok = false;
+					break;
+				}
+				if (stale_count == stale_cap) {
+					size_t capacity = stale_cap != 0
+							  ? stale_cap * 2
+							  : 64;
+					char **grown = realloc(
+						stale,
+						capacity * sizeof(*grown));
+
+					if (grown == NULL) {
+						free(copy);
+						ok = false;
+						break;
+					}
+					stale = grown;
+					stale_cap = capacity;
+				}
+				stale[stale_count++] = copy;
+			}
 			db_index++;
 		} else if (cmp > 0) {
 			ok = launcher_array_push(&changed, entry);
@@ -432,10 +373,27 @@ static bool upsert_changed_entries(launcher_index_system *system,
 		ok = launcher_database_upsert_entries(system->db, &changed,
 						      wall_now_ns());
 	}
-	if (ok && out_changed != NULL) {
-		*out_changed = changed.len;
+	if (ok && stale_count > 0) {
+		ok = launcher_database_delete_many(
+			system->db, (const char *const *)stale, stale_count);
+	}
+	if (ok) {
+		if (out_changed != NULL) {
+			*out_changed = changed.len;
+		}
+		if (out_deleted != NULL) {
+			*out_deleted = stale_count;
+		}
 	}
 out:
+	{
+		size_t stale_i;
+
+		for (stale_i = 0; stale_i < stale_count; stale_i++) {
+			free(stale[stale_i]);
+		}
+		free(stale);
+	}
 	if (changed.elem_size != 0) {
 		launcher_array_deinit(&changed); /* shallow: paths owned
 						    by the scan results */
@@ -493,14 +451,10 @@ static void *worker_main(void *arg)
 			 * commits nothing. */
 			size_t changed = 0;
 			size_t deleted = 0;
-			bool applied = upsert_changed_entries(system,
-							      &scanned,
-							      &changed);
-
-			if (applied && scan_stats.roots_failed == 0) {
-				applied = delete_stale(system, &scanned,
-						       &deleted);
-			}
+			bool applied = upsert_changed_entries(
+				system, &scanned,
+				scan_stats.roots_failed == 0, &changed,
+				&deleted);
 			if (applied && (changed > 0 || deleted > 0)) {
 				bump_generation(system);
 			}
@@ -908,6 +862,17 @@ void launcher_index_system_entry_info_clear(
 	free(info->path);
 	free(info->basename);
 	memset(info, 0, sizeof(*info));
+}
+
+bool launcher_index_system_list_after(
+	launcher_index_system *system, const char *after_path, size_t limit,
+	launcher_database_record_callback callback, void *context)
+{
+	if (system == NULL || !system->initialized || system->db == NULL) {
+		return false;
+	}
+	return launcher_database_list_after(system->db, after_path, limit,
+					    callback, context);
 }
 
 bool launcher_index_system_get_status(launcher_index_system *system,
