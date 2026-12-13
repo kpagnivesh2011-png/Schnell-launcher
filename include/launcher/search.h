@@ -123,6 +123,39 @@ bool launcher_search_register_collection(launcher_search_engine *engine,
 bool launcher_search_start(launcher_search_engine *engine);
 
 /*
+ * Enable/disable synthesized calculator results: when enabled, a
+ * query that launcher_calculator_parse_query() accepts also yields
+ * a CALCULATOR result (title = formatted value, candidate_id 0)
+ * updated on every keystroke. Disabled by default. False while a
+ * search is actively scanning. Note the calculator result's
+ * text/title point into alternating engine buffers (swapped with
+ * each publish), unlike registered candidates whose strings stay
+ * valid until clear/destroy.
+ */
+bool launcher_search_set_calculator_enabled(launcher_search_engine *engine,
+					    bool enabled);
+
+/*
+ * Enable/disable the synthesized Google fallback result. When
+ * enabled, a query with no sufficiently relevant local result
+ * (no exact/prefix-tier local match) also yields a WEB result
+ * ("Search Google for \"…\"") ranked after all local results; an
+ * explicit '?' prefix forces the web result to the front instead.
+ * Only the URL/text is constructed locally — never any network
+ * activity. Disabled by default; false while scanning.
+ */
+bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
+					      bool enabled);
+
+/*
+ * Remove every registered candidate (and any published results,
+ * which referenced them). For catalogue refreshes (e.g. a rescanned
+ * application index). False while a search is actively scanning.
+ * Registration sequences restart from 0 afterwards.
+ */
+bool launcher_search_clear_candidates(launcher_search_engine *engine);
+
+/*
  * Submit a new query (the live-search entry point: call on every
  * keystroke, no Enter needed). Returns its generation (> 0), or 0 on
  * error (NULL args, allocation failure, engine stopping). The query

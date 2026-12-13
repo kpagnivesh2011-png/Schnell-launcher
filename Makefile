@@ -48,12 +48,20 @@ ENGINE_OBJECTS := $(BUILD_DIR)/search/engine.o $(BUILD_DIR)/search/ranking.o
 INDEXER_OBJECTS := $(BUILD_DIR)/indexer/scanner.o $(BUILD_DIR)/indexer/ignore.o \
 	$(BUILD_DIR)/indexer/database.o $(BUILD_DIR)/indexer/watcher.o \
 	$(BUILD_DIR)/indexer/index_system.o
+APPLICATIONS_OBJECTS := $(BUILD_DIR)/applications/desktop_entry.o \
+	$(BUILD_DIR)/applications/discovery.o \
+	$(BUILD_DIR)/applications/application_index.o \
+	$(BUILD_DIR)/applications/launch.o
+CALCULATOR_OBJECTS := $(BUILD_DIR)/calculator/lexer.o \
+	$(BUILD_DIR)/calculator/parser.o $(BUILD_DIR)/calculator/format.o
+WEB_OBJECTS := $(BUILD_DIR)/web/google_url.o
 
 BIN := $(BUILD_DIR)/launcherd
 
 TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
 	test_string_util test_logging test_time test_matcher test_search \
-	test_ranking test_indexer test_database test_watcher test_index_system
+	test_ranking test_indexer test_database test_watcher test_index_system \
+	test_applications test_calculator test_web
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 
@@ -73,9 +81,9 @@ $(BUILD_DIR)/vendor/%.o: vendor/%.c | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(VENDOR_CFLAGS) -MMD -MP -MF $(@:%.o=%.d) -c $< -o $@
 
-$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) | $(BUILD_DIR)
+$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
 
 BENCH_BIN := $(BUILD_DIR)/bench_search
 BENCH_INDEX_BIN := $(BUILD_DIR)/bench_index

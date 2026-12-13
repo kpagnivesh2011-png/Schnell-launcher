@@ -18,11 +18,13 @@
 #include <time.h>
 
 #include "launcher/array.h"
+#include "launcher/calculator.h"
 #include "launcher/config.h"
 #include "launcher/matcher.h"
 #include "launcher/memory.h"
 #include "launcher/strbuf.h"
 #include "launcher/string_util.h"
+#include "launcher/web.h"
 
 typedef struct {
 	uint64_t id;
@@ -66,6 +68,18 @@ struct launcher_search_engine {
 	size_t worker_count;
 	launcher_result *published_results;
 	size_t published_count;
+
+	bool calculator_enabled; /* guarded by mutex, read by worker */
+	/* ping-pong with worker/published results on publish */
+	launcher_strbuf calculator_worker_text;
+	launcher_strbuf calculator_worker_title;
+	launcher_strbuf calculator_published_text;
+	launcher_strbuf calculator_published_title;
+	bool web_fallback_enabled; /* guarded by mutex, read by worker */
+	launcher_strbuf web_worker_text;
+	launcher_strbuf web_worker_title;
+	launcher_strbuf web_published_text;
+	launcher_strbuf web_published_title;
 
 	_Atomic uint64_t latest_generation;
 	_Atomic bool shutdown_requested;
@@ -177,6 +191,45 @@ static void topk_insert(launcher_result *results, size_t *count,
 	if (*count < capacity) {
 		(*count)++;
 	}
+}
+
+/*
+ * Insert a synthesized web result. Fallback web results rank after
+ * all locals (comparator), so when the top-K is full the last local
+ * is evicted to reserve the fallback slot. Explicit web results
+ * are forced to the front (user intent), evicting the last entry.
+ * An identical already-registered web result is left to the normal
+ * dedup logic in topk_insert.
+ */
+static void insert_web_result(launcher_result *results, size_t *count,
+			      size_t capacity, const launcher_result *web,
+			      bool forced_front)
+{
+	size_t i;
+
+	for (i = 0; i < *count; i++) {
+		if (same_identity(web, &results[i])) {
+			topk_insert(results, count, capacity, web);
+			return;
+		}
+	}
+	if (forced_front) {
+		size_t move_to = *count < capacity ? *count : capacity - 1;
+		size_t j;
+
+		for (j = move_to; j > 0; j--) {
+			results[j] = results[j - 1];
+		}
+		results[0] = *web;
+		if (*count < capacity) {
+			(*count)++;
+		}
+		return;
+	}
+	if (*count == capacity) {
+		(*count)--; /* reserve the last slot for the fallback */
+	}
+	topk_insert(results, count, capacity, web);
 }
 
 /* ---------------- worker ---------------- */
@@ -340,11 +393,27 @@ static bool run_search(struct launcher_search_engine *engine,
 	const stored_candidate *candidates = engine->candidates.data;
 	size_t total = engine->candidates.len;
 	const char *query = launcher_strbuf_cstr(&engine->worker_query);
+	const char *local_query = query;
+	const char *explicit_term = NULL;
 	int64_t now_unix_ns;
 	size_t i;
 
+	/* Explicit web prefix: locals (and the calculator) search the
+	 * stripped term; the web synthesis below reads the same range.
+	 * The worker buffer is ours, so terminate the term in place. */
+	if (launcher_web_is_explicit_query(query, &explicit_term)) {
+		char *end = (char *)explicit_term + strlen(explicit_term);
+
+		while (end > explicit_term &&
+		       (end[-1] == ' ' || end[-1] == '\t')) {
+			end--;
+			*end = '\0';
+		}
+		local_query = explicit_term;
+	}
+
 	engine->worker_count = 0;
-	if (query[0] == '\0') {
+	if (local_query[0] == '\0') {
 		return true; /* empty query: published empty result list */
 	}
 	now_unix_ns = wall_clock_unix_ns();
@@ -355,12 +424,136 @@ static bool run_search(struct launcher_search_engine *engine,
 		    !generation_is_current(engine, generation)) {
 			return false;
 		}
-		if (!evaluate_candidate(engine, query, generation, now_unix_ns,
+		if (!evaluate_candidate(engine, local_query, generation, now_unix_ns,
 					&candidates[i], &result)) {
 			continue;
 		}
 		topk_insert(engine->worker_results, &engine->worker_count,
 			    engine->max_results, &result);
+	}
+
+	/* Synthesized calculator result for live expressions. */
+	if (engine->calculator_enabled) {
+		double value;
+
+		if (launcher_calculator_parse_query(local_query, &value)) {
+			char formatted[64];
+			launcher_result calc;
+
+			memset(&calc, 0, sizeof(calc));
+			launcher_strbuf_clear(&engine->calculator_worker_text);
+			launcher_strbuf_clear(&engine->calculator_worker_title);
+			if (launcher_calculator_format_value(
+				    value, formatted, sizeof(formatted)) &&
+			    launcher_strbuf_append(&engine->calculator_worker_text,
+						   local_query) &&
+			    launcher_strbuf_append(
+				    &engine->calculator_worker_title, formatted)) {
+				calc.candidate_id = 0;
+				calc.type = LAUNCHER_RESULT_CALCULATOR;
+				calc.text =
+					launcher_strbuf_cstr(&engine->calculator_worker_text);
+				calc.title = launcher_strbuf_cstr(
+					&engine->calculator_worker_title);
+				calc.subtitle = "Calculator";
+				calc.score = INFINITY;
+				calc.rank_tier = 3;
+				calc.sequence = UINT64_MAX;
+				calc.generation = generation;
+				calc.relevance_score =
+					LAUNCHER_RANK_EXACT_QUALITY +
+					engine->ranking_weights
+						.type_bonus[LAUNCHER_RESULT_CALCULATOR];
+				calc.usage_score = 0.0;
+				topk_insert(engine->worker_results,
+					    &engine->worker_count,
+					    engine->max_results, &calc);
+			}
+		}
+	}
+	/* Synthesized Google fallback (local construction only). */
+	if (engine->web_fallback_enabled) {
+		const char *term = NULL;
+		bool explicit = launcher_web_is_explicit_query(query, &term);
+		const char *term_start;
+		const char *term_end;
+		bool strong_local = false;
+		size_t result_index;
+
+		if (!explicit) {
+			term = query;
+		}
+		term_start = term;
+		while (*term_start == ' ' || *term_start == '\t') {
+			term_start++;
+		}
+		term_end = term_start + strlen(term_start);
+		while (term_end > term_start &&
+		       (term_end[-1] == ' ' || term_end[-1] == '\t')) {
+			term_end--;
+		}
+		for (result_index = 0; result_index < engine->worker_count;
+		     result_index++) {
+			const launcher_result *r =
+				&engine->worker_results[result_index];
+
+			if (r->type != LAUNCHER_RESULT_WEB && r->rank_tier >= 2) {
+				strong_local = true;
+				break;
+			}
+		}
+		if (term_end > term_start && (explicit || !strong_local)) {
+			launcher_result web;
+			double score = 0.0;
+
+			memset(&web, 0, sizeof(web));
+			launcher_strbuf_clear(&engine->web_worker_text);
+			launcher_strbuf_clear(&engine->web_worker_title);
+			if (launcher_strbuf_append_n(&engine->web_worker_text,
+						     term_start,
+						     (size_t)(term_end - term_start)) &&
+			    launcher_strbuf_append(&engine->web_worker_title,
+						   "Search Google for \"") &&
+			    launcher_strbuf_append_n(&engine->web_worker_title,
+						     term_start,
+						     (size_t)(term_end - term_start)) &&
+			    launcher_strbuf_append_char(&engine->web_worker_title,
+							'"')) {
+				web.candidate_id = UINT64_MAX;
+				web.type = LAUNCHER_RESULT_WEB;
+				web.text = launcher_strbuf_cstr(
+					&engine->web_worker_text);
+				web.title = launcher_strbuf_cstr(
+					&engine->web_worker_title);
+				web.subtitle = "Google Search";
+				web.sequence = UINT64_MAX - 1;
+				web.generation = generation;
+				if (explicit) {
+					web.score = INFINITY;
+					web.rank_tier = 3;
+					web.relevance_score =
+						LAUNCHER_RANK_EXACT_QUALITY +
+						engine->ranking_weights
+							.type_bonus[LAUNCHER_RESULT_WEB];
+				} else {
+					web.rank_tier = 1;
+					if (!launcher_matcher_score(
+						    web.text, web.title, &score)) {
+						score = 0.0;
+					}
+					web.score = score;
+					web.relevance_score =
+						clamp_quality(score) +
+						engine->ranking_weights
+							.type_bonus[LAUNCHER_RESULT_WEB];
+				}
+				web.usage_score = 0.0;
+				insert_web_result(engine->worker_results,
+						  &engine->worker_count,
+						  engine->max_results, &web,
+						  explicit);
+			}
+		}
 	}
 	return generation_is_current(engine, generation);
 }
@@ -401,12 +594,28 @@ static void *worker_main(void *arg)
 		    generation == engine->latest_generation_locked) {
 			launcher_result *tmp = engine->published_results;
 			size_t tmp_count = engine->published_count;
+			launcher_strbuf spare_text;
+			launcher_strbuf spare_title;
 
 			engine->published_results = engine->worker_results;
 			engine->published_count = engine->worker_count;
 			engine->worker_results = tmp;
 			engine->worker_count = tmp_count;
 			engine->published_generation = generation;
+			spare_text = engine->calculator_published_text;
+			engine->calculator_published_text =
+				engine->calculator_worker_text;
+			engine->calculator_worker_text = spare_text;
+			spare_title = engine->calculator_published_title;
+			engine->calculator_published_title =
+				engine->calculator_worker_title;
+			engine->calculator_worker_title = spare_title;
+			spare_text = engine->web_published_text;
+			engine->web_published_text = engine->web_worker_text;
+			engine->web_worker_text = spare_text;
+			spare_title = engine->web_published_title;
+			engine->web_published_title = engine->web_worker_title;
+			engine->web_worker_title = spare_title;
 		}
 		pthread_cond_broadcast(&engine->done_cond);
 		pthread_mutex_unlock(&engine->mutex);
@@ -474,6 +683,14 @@ launcher_search_engine *launcher_search_create_with_weights(
 	}
 	launcher_strbuf_init(&engine->pending_query);
 	launcher_strbuf_init(&engine->worker_query);
+	launcher_strbuf_init(&engine->calculator_worker_text);
+	launcher_strbuf_init(&engine->calculator_worker_title);
+	launcher_strbuf_init(&engine->calculator_published_text);
+	launcher_strbuf_init(&engine->calculator_published_title);
+	launcher_strbuf_init(&engine->web_worker_text);
+	launcher_strbuf_init(&engine->web_worker_title);
+	launcher_strbuf_init(&engine->web_published_text);
+	launcher_strbuf_init(&engine->web_published_title);
 	engine->worker_results = calloc(max_results, sizeof(launcher_result));
 	engine->published_results =
 		calloc(max_results, sizeof(launcher_result));
@@ -511,6 +728,14 @@ void launcher_search_destroy(launcher_search_engine *engine)
 	}
 	launcher_strbuf_deinit(&engine->pending_query);
 	launcher_strbuf_deinit(&engine->worker_query);
+	launcher_strbuf_deinit(&engine->calculator_worker_text);
+	launcher_strbuf_deinit(&engine->calculator_worker_title);
+	launcher_strbuf_deinit(&engine->calculator_published_text);
+	launcher_strbuf_deinit(&engine->calculator_published_title);
+	launcher_strbuf_deinit(&engine->web_worker_text);
+	launcher_strbuf_deinit(&engine->web_worker_title);
+	launcher_strbuf_deinit(&engine->web_published_text);
+	launcher_strbuf_deinit(&engine->web_published_title);
 	free(engine->worker_results);
 	free(engine->published_results);
 	if (engine->conds_ready) {
@@ -635,6 +860,67 @@ rollback:
 	}
 	pthread_mutex_unlock(&engine->mutex);
 	return false;
+}
+
+bool launcher_search_set_calculator_enabled(launcher_search_engine *engine,
+					    bool enabled)
+{
+	if (engine == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&engine->mutex);
+	if (engine->stopping || engine->searching) {
+		pthread_mutex_unlock(&engine->mutex);
+		return false;
+	}
+	engine->calculator_enabled = enabled;
+	pthread_mutex_unlock(&engine->mutex);
+	return true;
+}
+
+bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
+					      bool enabled)
+{
+	if (engine == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&engine->mutex);
+	if (engine->stopping || engine->searching) {
+		pthread_mutex_unlock(&engine->mutex);
+		return false;
+	}
+	engine->web_fallback_enabled = enabled;
+	pthread_mutex_unlock(&engine->mutex);
+	return true;
+}
+
+bool launcher_search_clear_candidates(launcher_search_engine *engine)
+{
+	stored_candidate *stored;
+	size_t i;
+
+	if (engine == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&engine->mutex);
+	if (engine->stopping || engine->searching) {
+		pthread_mutex_unlock(&engine->mutex);
+		return false;
+	}
+	stored = engine->candidates.data;
+	for (i = 0; i < engine->candidates.len; i++) {
+		free(stored[i].block);
+	}
+	engine->candidates.len = 0;
+	engine->next_sequence = 0;
+	/* published results pointed into candidate storage: drop them */
+	engine->published_count = 0;
+	engine->worker_count = 0;
+	engine->published_generation = engine->latest_generation_locked;
+	engine->consumed_generation = engine->published_generation;
+	pthread_cond_broadcast(&engine->done_cond);
+	pthread_mutex_unlock(&engine->mutex);
+	return true;
 }
 
 /* ---------------- submit / collect ---------------- */

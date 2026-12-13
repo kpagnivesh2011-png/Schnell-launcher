@@ -3,11 +3,11 @@
 A fast, minimal, keyboard-first Linux launcher (application and file search,
 calculator, web fallback) that updates results after every character typed.
 
-**Status:** build skeleton, foundational C utilities, fzy matcher, the
-asynchronous live-search engine with unified ranking, and the
-persistent indexing subsystem (scanner + SQLite + inotify watcher,
-see `LAUNCHER_PLAN.md` Milestones 0–3). Applications, calculator, web
-fallback, IPC and UI arrive in later milestones.
+**Status:** skeleton, utilities, fzy matcher, async search engine with
+unified ranking, persistent indexing subsystem, XDG application
+discovery/launching, built-in calculator, and Google fallback (see
+`LAUNCHER_PLAN.md` Milestones 0–6 core-minus-IPC/UI). IPC and the
+Wayland UI arrive in later milestones.
 
 ## Fuzzy matcher (`src/search/matcher_fzy.c`)
 
@@ -121,6 +121,60 @@ schema/recovery flags, live process RSS/CPU, and database file
 sizes. Covered by `tests/test_index_system.c`, including restart
 persistence and searchable incremental changes.
 
+## Applications (`src/applications/`)
+
+`launcher/applications.h` discovers applications from XDG data dirs
+(`<dir>/applications`, highest precedence wins by desktop ID),
+parses desktop entries with a proper spec parser (groups, localized
+keys with locale fallback, escapes, lists, quoted Exec tokenisation),
+and filters Hidden/NoDisplay, OnlyShowIn/NotShowIn (against
+`XDG_CURRENT_DESKTOP`), and TryExec availability. Records hold name,
+generic name, comment, icon, keywords, categories, parsed Exec argv,
+and desktop actions. Configured aliases (by desktop ID or app name)
+become searchable terms on their target. Available apps register
+into the search engine as APPLICATION candidates (searchable corpus:
+aliases, name, generic, comment, keywords, executable, desktop ID),
+and refresh works via rediscover + `launcher_search_clear_candidates`.
+Launching expands field codes (`%f %F %u %U %i %c %k %%`, deprecated
+codes removed) and uses `posix_spawn`/`posix_spawnp` — never a shell;
+`Terminal=true` entries require an explicit terminal prefix in the
+launch options. Covered by `tests/test_applications.c` over
+temporary XDG trees (precedence/duplicates, filtering, localisation,
+quoting, aliases, per-character search, launching incl. actions and
+terminal gating).
+
+## Calculator (`src/calculator/`)
+
+`launcher/calculator.h` implements a proper lexer + recursive-descent
+parser (`lexer.c`, `parser.c`, `format.c`): `+ - * / %`, parentheses,
+right-associative `^`, unary +/-, decimal and exponent numbers parsed
+manually (locale-free `.`), `fmod` modulo. Recursion depth is bounded
+(64), every operation is finite-checked, and division/modulo by zero
+and malformed input are reported errors — never eval, never a shell.
+`launcher_calculator_parse_query()` recognises only complete
+expressions containing an operator/parenthesis, so plain numbers and
+text queries fall through to normal search. Results format with
+`%.15g` (no trailing zeros, `-0` → `0`) for accepting/copying.
+Enabling calculator results on the search engine
+(`launcher_search_set_calculator_enabled`) synthesises a CALCULATOR
+result (title = formatted value) updated on every keystroke.
+Extensive coverage in `tests/test_calculator.c`.
+
+## Google fallback (`src/web/google_url.c`)
+
+`launcher/web.h` builds `https://www.google.com/search?q=…` URLs
+locally with strict percent-encoding (everything outside
+`A-Za-z0-9-_.~` becomes `%XX`, UTF-8 byte-wise) — no network requests
+and no suggestions while typing. Enabling the fallback on the search
+engine (`launcher_search_set_web_fallback_enabled`) synthesises a
+WEB result (`Search Google for "…"`) only when no local
+exact/prefix-tier match exists, always ranked after local results
+(with a reserved top-K slot so a full list of weak matches can't
+crowd it out). A leading `?` forces the web result to the front for
+the stripped term (locals still search the stripped term below it).
+Opening a result uses the system browser via `xdg-open`
+(`posix_spawnp`, argv only). Covered by `tests/test_web.c`.
+
 ### Unified ranking (`src/search/ranking.c`)
 
 Applications, files/directories, calculator and web candidates share
@@ -211,9 +265,14 @@ src/indexer/        scanner.c (traversal, parallel workers, async job),
                     ignore.c (.gitignore/.ignore rules), database.c
                     (SQLite storage), watcher.c (inotify updates),
                     index_system.c (coordinated lifecycle)
-src/applications/   desktop-entry discovery/parsing and safe launching
-src/calculator/     arithmetic parser and formatting
-src/web/            Google fallback URL construction
+src/applications/   desktop_entry.c (spec parser), discovery.c (XDG
+                    precedence/filtering), application_index.c (records,
+                    engine registration), launch.c (field expansion +
+                    posix_spawn)
+src/calculator/     lexer.c, parser.c (bounded recursive descent),
+                    format.c (%.15g result formatting)
+src/web/            google_url.c (percent-encoded URL building,
+                    explicit-`?` detection, xdg-open spawning)
 src/daemon/         launcherd entry point (src/daemon/main.c)
 src/client/         launcher UI client (after the core)
 src/ui/             Wayland UI (after the core)
