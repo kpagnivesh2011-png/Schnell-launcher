@@ -9,12 +9,18 @@
  * ignoring LAUNCHER_SOCK.
  */
 
+#include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include "../src/client/instance.h"
 
@@ -75,6 +81,10 @@ static void test_contention_and_wakeup(void)
 	CHECK(first != NULL);
 	CHECK(!already_running);
 	CHECK(launcher_ui_instance_fd(first) >= 0);
+	/* The control fd must not leak into the auto-spawned
+	 * daemon (spawn_daemon relies on close-on-exec). */
+	CHECK((fcntl(launcher_ui_instance_fd(first), F_GETFD) &
+	       FD_CLOEXEC) != 0);
 	/* Nothing wakes a freshly acquired instance. */
 	CHECK(!launcher_ui_instance_handle_wakeup(first));
 
@@ -110,6 +120,33 @@ static void test_contention_and_wakeup(void)
 	launcher_ui_instance_release(first);
 }
 
+/* Regression: the UI auto-spawns schnelld while holding the
+ * instance lock. If the lock fd lacks FD_CLOEXEC, the daemon
+ * inherits the open file description and keeps the flock held
+ * after the UI exits, so every later launch silently exits via
+ * the wake path with no window. The probe child (this binary
+ * re-exec'd) must be able to acquire once the parent releases;
+ * with the leak it never can (its own inherited fd holds it). */
+static void test_lock_not_inherited_by_spawned_child(void)
+{
+	launcher_ui_instance *first = NULL;
+	bool already_running = false;
+	char *const probe_argv[] = {(char *)"/proc/self/exe",
+				    (char *)"--probe-lock", NULL};
+	pid_t pid = 0;
+	int status = 0;
+	struct timespec delay = {0, 300000000L};
+
+	CHECK(launcher_ui_instance_try_acquire(&first, &already_running));
+	CHECK(first != NULL && !already_running);
+	CHECK(posix_spawnp(&pid, "/proc/self/exe", NULL, NULL, probe_argv,
+			   environ) == 0);
+	nanosleep(&delay, NULL); /* let the probe exec and inherit */
+	launcher_ui_instance_release(first);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void test_null_safety(void)
 {
 	CHECK(launcher_ui_instance_fd(NULL) == -1);
@@ -117,8 +154,32 @@ static void test_null_safety(void)
 	launcher_ui_instance_release(NULL); /* must not crash */
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "--probe-lock") == 0) {
+		/* Retry until the parent holder releases (or fail
+		 * after ~5 s). Exit 0 = acquired, 2 = unexpected
+		 * error, 3 = still locked (fd leaked across exec). */
+		int attempt;
+
+		for (attempt = 0; attempt < 500; attempt++) {
+			launcher_ui_instance *probe = NULL;
+			bool running = false;
+			struct timespec tick = {0, 10000000L};
+
+			if (launcher_ui_instance_try_acquire(&probe,
+							     &running)) {
+				launcher_ui_instance_release(probe);
+				return 0;
+			}
+			if (!running) {
+				return 2;
+			}
+			nanosleep(&tick, NULL);
+		}
+		return 3;
+	}
+
 	snprintf(sock_path, sizeof(sock_path),
 		 "/tmp/schnell-instance-test-%ld.sock", (long)getpid());
 	snprintf(lock_path, sizeof(lock_path), "%s.ui.lock", sock_path);
@@ -132,6 +193,7 @@ int main(void)
 
 	test_paths();
 	test_contention_and_wakeup();
+	test_lock_not_inherited_by_spawned_child();
 	test_null_safety();
 
 	unsetenv("LAUNCHER_SOCK");

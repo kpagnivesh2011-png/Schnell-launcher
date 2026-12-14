@@ -565,6 +565,7 @@ static void check_oracle_query(launcher_search_engine *engine,
 		bool any = false;
 		bool best_is_name = false;
 		bool token_exact_name = false;
+		bool starts_with_name = false;
 		int best_field = 0;
 		double best_score = 0.0;
 		int tier = 1;
@@ -599,6 +600,11 @@ static void check_oracle_query(launcher_search_engine *engine,
 			    field_token_exact_oracle(fields[f], query)) {
 				token_exact_name = true;
 			}
+			if (strlen(query) >= 2 && is_name[f] &&
+			    !starts_with_name &&
+			    starts_with_ci_oracle(fields[f], query)) {
+				starts_with_name = true;
+			}
 			if (!any || field_score > best_score ||
 			    (field_score == best_score && is_name[f] &&
 			     !best_is_name)) {
@@ -622,8 +628,12 @@ static void check_oracle_query(launcher_search_engine *engine,
 		entry->relevance =
 			quality +
 			(tier == 2 ? weights.prefix_bonus : 0.0) +
+			(token_exact_name
+				 ? weights.token_exact_bonus
+				 : starts_with_name
+				       ? weights.starts_with_bonus
+				       : 0.0) +
 			(best_is_name ? weights.name_bonus : 0.0) +
-			(token_exact_name ? weights.token_exact_bonus : 0.0) +
 			weights.type_bonus[spec->type];
 		entry->usage = launcher_ranking_usage_score(
 			&weights, spec->use_count, spec->last_used_unix_ns,

@@ -118,7 +118,12 @@ bool launcher_ui_instance_try_acquire(launcher_ui_instance **out,
 	instance->lock_fd = -1;
 	instance->control_fd = -1;
 
-	instance->lock_fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+	/* O_CLOEXEC is load-bearing: the UI auto-spawns schnelld
+	 * while holding this lock, and an inherited fd would keep
+	 * the flock held (same open file description) after the UI
+	 * exits, making every later launch take the wake-and-exit
+	 * path with no window. */
+	instance->lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	if (instance->lock_fd < 0) {
 		LAUNCHER_LOG_WARN("instance: cannot open lock file %s: %s",
 				  lock_path, strerror(errno));
@@ -146,7 +151,8 @@ bool launcher_ui_instance_try_acquire(launcher_ui_instance **out,
 		launcher_ui_instance_release(instance);
 		return false;
 	}
-	control_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	control_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+			    0);
 	if (control_fd < 0) {
 		LAUNCHER_LOG_WARN("instance: socket() failed: %s",
 				  strerror(errno));
@@ -196,7 +202,7 @@ bool launcher_ui_instance_wake_existing(void)
 	    !fill_control_address(control_path, &address)) {
 		return false;
 	}
-	fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
 		return false;
 	}

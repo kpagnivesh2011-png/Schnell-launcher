@@ -391,6 +391,8 @@ static const char *type_name(launcher_result_type type)
 		return "calculator";
 	case LAUNCHER_RESULT_WEB:
 		return "web";
+	case LAUNCHER_RESULT_DICTIONARY:
+		return "dictionary";
 	default:
 		return "?";
 	}
@@ -513,6 +515,13 @@ static void accept_first_result(cli_context *ctx)
 	switch (result->type) {
 	case LAUNCHER_RESULT_CALCULATOR:
 		printf("ACTION copy %s\n", result->title);
+		break;
+	case LAUNCHER_RESULT_DICTIONARY:
+		/* Subtitle is the definition (or a status line when
+		 * sdcv/the entry is unavailable); copying is the
+		 * terminal harness's ACTION, as for the calculator. */
+		printf("ACTION copy %s\n",
+		       result->subtitle != NULL ? result->subtitle : "");
 		break;
 	case LAUNCHER_RESULT_WEB: {
 		char url[4096];
@@ -786,6 +795,7 @@ int main(int argc, char **argv)
 	if (ctx.engine == NULL || ctx.results == NULL ||
 	    !launcher_search_set_calculator_enabled(ctx.engine, true) ||
 	    !launcher_search_set_web_fallback_enabled(ctx.engine, true) ||
+	    !launcher_search_set_dictionary_enabled(ctx.engine, true) ||
 	    !launcher_search_start(ctx.engine)) {
 		fprintf(stderr, "schnell-cli: engine start failed\n");
 		goto cleanup;

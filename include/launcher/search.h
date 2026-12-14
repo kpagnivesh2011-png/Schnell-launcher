@@ -84,6 +84,8 @@ typedef struct {
  */
 typedef struct {
 	double prefix_bonus;
+	double starts_with_bonus; /* name field starts with the query;
+				  * not stacked with token_exact_bonus */
 	double token_exact_bonus;
 	double name_bonus;
 	double type_bonus[LAUNCHER_RESULT_TYPE_COUNT];
@@ -154,6 +156,24 @@ bool launcher_search_set_calculator_enabled(launcher_search_engine *engine,
  */
 bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
 					      bool enabled);
+
+/*
+ * Enable/disable synthesized inline dictionary results. When
+ * enabled, a query with an explicit "dict " prefix (see
+ * launcher/dictionary.h) searches locals for the stripped term and
+ * forces one DICTIONARY result to the front; its subtitle is the
+ * first definition looked up with one short-lived sdcv process on
+ * the worker (killed if the generation goes stale), or an
+ * explanatory line when sdcv/the entry is unavailable. Calculator
+ * and web synthesis are suppressed for dict queries. Disabled by
+ * default; false while scanning. Like calculator/web results, the
+ * dictionary result's strings point into alternating engine buffers
+ * swapped per publish: copy them before submitting the next query.
+ * candidate_id is LAUNCHER_DICTIONARY_ID_FOUND when the subtitle
+ * is a real definition, else LAUNCHER_DICTIONARY_ID_UNAVAILABLE.
+ */
+bool launcher_search_set_dictionary_enabled(launcher_search_engine *engine,
+					    bool enabled);
 
 /*
  * Remove every registered candidate (and any published results,

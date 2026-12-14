@@ -22,6 +22,7 @@
 #include "launcher/array.h"
 #include "launcher/calculator.h"
 #include "launcher/config.h"
+#include "launcher/dictionary.h"
 #include "launcher/matcher.h"
 #include "launcher/memory.h"
 #include "launcher/strbuf.h"
@@ -101,6 +102,23 @@ struct launcher_search_engine {
 	launcher_strbuf web_worker_title;
 	launcher_strbuf web_published_text;
 	launcher_strbuf web_published_title;
+	bool dictionary_enabled; /* guarded by mutex, read by worker */
+	/* ping-pong with worker/published results on publish; the
+	 * subtitle pair carries the definition (or status line). */
+	launcher_strbuf dictionary_worker_text;
+	launcher_strbuf dictionary_worker_title;
+	launcher_strbuf dictionary_worker_subtitle;
+	launcher_strbuf dictionary_published_text;
+	launcher_strbuf dictionary_published_title;
+	launcher_strbuf dictionary_published_subtitle;
+	/* One-entry lookup cache (worker-owned): the last completed
+	 * FOUND/NOT_FOUND term and the subtitle shown for it, so
+	 * re-running the identical query (catalogue refresh,
+	 * backspace-and-retype) never respawns sdcv. */
+	launcher_strbuf dictionary_cache_term;
+	launcher_strbuf dictionary_cache_subtitle;
+	launcher_dictionary_status dictionary_cache_status;
+	bool dictionary_cache_valid;
 
 	_Atomic uint64_t latest_generation;
 	_Atomic bool shutdown_requested;
@@ -312,14 +330,15 @@ static void topk_insert(launcher_result *results, size_t *count,
 }
 
 /*
- * Insert a synthesized web result. Fallback web results rank after
- * all locals (comparator), so when the top-K is full the last local
- * is evicted to reserve the fallback slot. Explicit web results
- * are forced to the front (user intent), evicting the last entry.
- * An identical already-registered web result is left to the normal
- * dedup logic in topk_insert.
+ * Insert a synthesized result with special placement. Fallback web
+ * results rank after all locals (comparator), so when the top-K is
+ * full the last local is evicted to reserve the fallback slot.
+ * Forced results (explicit "?" web, "dict " dictionary) go to the
+ * front (user intent), evicting the last entry. An identical
+ * already-registered result is left to the normal dedup logic in
+ * topk_insert.
  */
-static void insert_web_result(launcher_result *results, size_t *count,
+static void insert_synthesized_result(launcher_result *results, size_t *count,
 			      size_t capacity, const launcher_result *web,
 			      bool forced_front)
 {
@@ -595,6 +614,7 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	bool any = false;
 	bool best_is_name = false;
 	bool token_exact_name = false;
+	bool starts_with_name = false;
 	/* Cached text-field prefix scans from the skip test below,
 	 * reused by the tier computation for the same field. */
 	bool text_scan_known = false;
@@ -753,6 +773,18 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 			    field_token_exact(fields[f], query)) {
 				token_exact_name = true;
 			}
+			/* Whole-field prefix (offset 0) in a name
+			 * field outranks a mid-field token-prefix
+			 * match at the same tier. Multi-byte only,
+			 * like token-exact: a one-byte field start
+			 * is too common to discriminate. The field
+			 * matched above, so it is at least
+			 * query_len long and the scan is in bounds. */
+			if (query_len >= 2 && is_name_field[f] &&
+			    !starts_with_name &&
+			    starts_with_ignore_case(fields[f], query)) {
+				starts_with_name = true;
+			}
 		}
 		if (!any || field_score > best_score ||
 		    (field_score == best_score && is_name_field[f] &&
@@ -783,11 +815,17 @@ static bool evaluate_candidate(const struct launcher_search_engine *engine,
 	out->generation = generation;
 	quality = tier == 3 ? LAUNCHER_RANK_EXACT_QUALITY
 			    : clamp_quality(best_score);
+	/* Token-exact and field-start are two strengths of the same
+	 * name-alignment signal; only the stronger applies, so an
+	 * exact token at a field start does not double-count. */
 	out->relevance_score =
 		quality + (tier == 2 ? engine->ranking_weights.prefix_bonus : 0.0) +
+		(token_exact_name
+			 ? engine->ranking_weights.token_exact_bonus
+			 : starts_with_name
+				   ? engine->ranking_weights.starts_with_bonus
+				   : 0.0) +
 		(best_is_name ? engine->ranking_weights.name_bonus : 0.0) +
-		(token_exact_name ? engine->ranking_weights.token_exact_bonus
-				  : 0.0) +
 		engine->ranking_weights.type_bonus[cand->type];
 	/* usage_score is identically 0 for never-used candidates
 	 * (frequency term 0, recency gated on use_count > 0, and
@@ -1130,8 +1168,8 @@ static bool single_char_cannot_enter(
  *   relevance is then bounded by adding only the bonuses the
  *   candidate could possibly earn: prefix when tier_ub is 2,
  *   name/token-exact only when a name field actually contains
- *   the query as a subsequence (token-exact checked exactly),
- *   plus the type bonus. Exact-tier candidates use the exact
+ *   the query as a subsequence (token-exact and field-start
+ *   checked exactly), plus the type bonus. Exact-tier candidates use the exact
  *   quality constant.
  *
  * Rejection requires the relevance bound to fall strictly below
@@ -1203,6 +1241,7 @@ static bool general_cannot_enter(const struct launcher_search_engine *engine,
 		size_t ub_len = shortest_usable;
 		double name_bonus = engine->ranking_weights.name_bonus;
 		double token_bonus = 0.0;
+		double start_bonus = 0.0;
 
 		if (!name_possible) {
 			/* Text-only bound; whether text actually
@@ -1211,23 +1250,52 @@ static bool general_cannot_enter(const struct launcher_search_engine *engine,
 			 * duplicate its has_match pass). */
 			ub_len = cand->text_len;
 			name_bonus = 0.0;
-		} else if (field_token_exact(cand->title, query) ||
-			   ((cand->field_flags & 2U) == 0 &&
-			    field_token_exact(basename, query))) {
-			token_bonus =
-				engine->ranking_weights.token_exact_bonus;
+		} else {
+			if (field_token_exact(cand->title, query) ||
+			    ((cand->field_flags & 2U) == 0 &&
+			     field_token_exact(basename, query))) {
+				token_bonus =
+					engine->ranking_weights.token_exact_bonus;
+			}
+			/* Field-start bonus is possible exactly when
+			 * a name field starts with the query
+			 * (length-guarded scans, query_len >= 2
+			 * as in evaluate_candidate). */
+			if ((cand->title_len >= query_len &&
+			     starts_with_ignore_case(cand->title, query)) ||
+			    (cand->basename_len >= query_len &&
+			     starts_with_ignore_case(basename, query))) {
+				start_bonus =
+					engine->ranking_weights.starts_with_bonus;
+			}
 		}
 		score_ub = fzy_score_upper_bound(query_len, ub_len);
 		quality_ub = tier_ub == 3 ? LAUNCHER_RANK_EXACT_QUALITY
 					  : clamp_quality(score_ub);
+		/* Token-exact and field-start do not stack (see
+		 * evaluate_candidate): the bound adds the larger. */
 		relevance_ub = quality_ub +
 			       (tier_ub == 2
 					? engine->ranking_weights.prefix_bonus
 					: 0.0) +
-			       name_bonus + token_bonus +
+			       (token_bonus > start_bonus ? token_bonus
+							  : start_bonus) +
+			       name_bonus +
 			       engine->ranking_weights.type_bonus[cand->type];
 	}
 	return relevance_ub < last->relevance_score - 0.01;
+}
+
+typedef struct {
+	struct launcher_search_engine *engine;
+	uint64_t generation;
+} dict_lookup_context;
+
+static bool dict_generation_current(void *context)
+{
+	dict_lookup_context *lookup = context;
+
+	return generation_is_current(lookup->engine, lookup->generation);
 }
 
 /* Scan the whole catalogue for the worker's current query. Fills
@@ -1241,13 +1309,32 @@ static bool run_search(struct launcher_search_engine *engine,
 	const char *query = launcher_strbuf_cstr(&engine->worker_query);
 	const char *local_query = query;
 	const char *explicit_term = NULL;
+	bool dict_query = false;
+	bool dict_mode = false;
 	int64_t now_unix_ns;
 	size_t i;
 
+	/* Explicit dictionary prefix: locals search the stripped
+	 * term below the synthesized dictionary result; calculator
+	 * and web synthesis are suppressed in dict mode. The worker
+	 * buffer is ours, so terminate the trimmed term in place. */
+	if (engine->dictionary_enabled) {
+		const char *dict_term = NULL;
+		size_t dict_len = 0;
+
+		if (launcher_dictionary_is_dict_query(query, &dict_term,
+						       &dict_len)) {
+			dict_query = true;
+			((char *)dict_term)[dict_len] = '\0';
+			local_query = dict_term;
+			dict_mode = dict_len > 0;
+		}
+	}
 	/* Explicit web prefix: locals (and the calculator) search the
 	 * stripped term; the web synthesis below reads the same range.
 	 * The worker buffer is ours, so terminate the term in place. */
-	if (launcher_web_is_explicit_query(query, &explicit_term)) {
+	if (!dict_query &&
+	    launcher_web_is_explicit_query(query, &explicit_term)) {
 		char *end = (char *)explicit_term + strlen(explicit_term);
 
 		while (end > explicit_term &&
@@ -1398,7 +1485,7 @@ static bool run_search(struct launcher_search_engine *engine,
 	}
 
 	/* Synthesized calculator result for live expressions. */
-	if (engine->calculator_enabled) {
+	if (engine->calculator_enabled && !dict_mode) {
 		double value;
 
 		if (launcher_calculator_parse_query(local_query, &value)) {
@@ -1437,7 +1524,7 @@ static bool run_search(struct launcher_search_engine *engine,
 		}
 	}
 	/* Synthesized Google fallback (local construction only). */
-	if (engine->web_fallback_enabled) {
+	if (engine->web_fallback_enabled && !dict_mode) {
 		const char *term = NULL;
 		bool explicit = launcher_web_is_explicit_query(query, &term);
 		const char *term_start;
@@ -1513,11 +1600,119 @@ static bool run_search(struct launcher_search_engine *engine,
 							.type_bonus[LAUNCHER_RESULT_WEB];
 				}
 				web.usage_score = 0.0;
-				insert_web_result(engine->worker_results,
+				insert_synthesized_result(engine->worker_results,
 						  &engine->worker_count,
 						  engine->max_results, &web,
 						  explicit);
 			}
+		}
+	}
+	/* Synthesized dictionary result for explicit "dict " queries:
+	 * one bounded sdcv lookup on this worker (or the one-entry
+	 * cache), forced to the front like explicit web. A lookup
+	 * cancelled by a newer generation aborts this scan. */
+	if (dict_mode) {
+		launcher_result dict;
+		launcher_dictionary_status status;
+		bool cache_hit = engine->dictionary_cache_valid &&
+				 strcmp(launcher_strbuf_cstr(
+						&engine->dictionary_cache_term),
+					local_query) == 0;
+		bool built = true;
+
+		launcher_strbuf_clear(&engine->dictionary_worker_text);
+		launcher_strbuf_clear(&engine->dictionary_worker_title);
+		launcher_strbuf_clear(&engine->dictionary_worker_subtitle);
+		if (cache_hit) {
+			status = engine->dictionary_cache_status;
+			built = launcher_strbuf_append(
+				&engine->dictionary_worker_subtitle,
+				launcher_strbuf_cstr(
+					&engine->dictionary_cache_subtitle));
+		} else {
+			char definition[LAUNCHER_DICTIONARY_MAX_DEFINITION];
+			dict_lookup_context lookup_context;
+
+			lookup_context.engine = engine;
+			lookup_context.generation = generation;
+			status = launcher_dictionary_lookup(
+				local_query, definition, sizeof(definition),
+				dict_generation_current, &lookup_context);
+			if (status == LAUNCHER_DICT_CANCELLED) {
+				return false; /* superseded mid-lookup */
+			}
+			if (status == LAUNCHER_DICT_FOUND) {
+				built = launcher_strbuf_append(
+					&engine->dictionary_worker_subtitle,
+					definition);
+			} else if (status == LAUNCHER_DICT_NOT_FOUND) {
+				built = launcher_strbuf_append_format(
+					&engine->dictionary_worker_subtitle,
+					"No definition found for \"%s\" in "
+					"local dictionaries",
+					local_query);
+			} else if (status == LAUNCHER_DICT_TIMEOUT) {
+				built = launcher_strbuf_append(
+					&engine->dictionary_worker_subtitle,
+					"Dictionary lookup timed out");
+			} else {
+				built = launcher_strbuf_append(
+					&engine->dictionary_worker_subtitle,
+					"Dictionary unavailable (sdcv not "
+					"found or unsupported output)");
+			}
+			if (built &&
+			    (status == LAUNCHER_DICT_FOUND ||
+			     status == LAUNCHER_DICT_NOT_FOUND) &&
+			    generation_is_current(engine, generation)) {
+				bool cached = true;
+
+				launcher_strbuf_clear(
+					&engine->dictionary_cache_term);
+				launcher_strbuf_clear(
+					&engine->dictionary_cache_subtitle);
+				cached = launcher_strbuf_append(
+						 &engine->dictionary_cache_term,
+						 local_query) &&
+					 launcher_strbuf_append(
+						 &engine->dictionary_cache_subtitle,
+						 launcher_strbuf_cstr(
+							 &engine->dictionary_worker_subtitle));
+				engine->dictionary_cache_status = status;
+				engine->dictionary_cache_valid = cached;
+			}
+		}
+		built = built &&
+			launcher_strbuf_append(&engine->dictionary_worker_text,
+					       local_query) &&
+			launcher_strbuf_append(&engine->dictionary_worker_title,
+					       local_query);
+		if (built) {
+			memset(&dict, 0, sizeof(dict));
+			dict.candidate_id =
+				status == LAUNCHER_DICT_FOUND
+					? LAUNCHER_DICTIONARY_ID_FOUND
+					: LAUNCHER_DICTIONARY_ID_UNAVAILABLE;
+			dict.type = LAUNCHER_RESULT_DICTIONARY;
+			dict.text = launcher_strbuf_cstr(
+				&engine->dictionary_worker_text);
+			dict.title = launcher_strbuf_cstr(
+				&engine->dictionary_worker_title);
+			dict.subtitle = launcher_strbuf_cstr(
+				&engine->dictionary_worker_subtitle);
+			dict.score = INFINITY;
+			dict.rank_tier = 3;
+			dict.sequence = UINT64_MAX - 2;
+			dict.generation = generation;
+			dict.relevance_score =
+				LAUNCHER_RANK_EXACT_QUALITY +
+				engine->ranking_weights
+					.type_bonus[LAUNCHER_RESULT_DICTIONARY];
+			dict.usage_score = 0.0;
+			insert_synthesized_result(engine->worker_results,
+						  &engine->worker_count,
+						  engine->max_results, &dict,
+						  true);
 		}
 	}
 	return generation_is_current(engine, generation);
@@ -1594,6 +1789,18 @@ static void *worker_main(void *arg)
 			spare_title = engine->web_published_title;
 			engine->web_published_title = engine->web_worker_title;
 			engine->web_worker_title = spare_title;
+			spare_text = engine->dictionary_published_text;
+			engine->dictionary_published_text =
+				engine->dictionary_worker_text;
+			engine->dictionary_worker_text = spare_text;
+			spare_title = engine->dictionary_published_title;
+			engine->dictionary_published_title =
+				engine->dictionary_worker_title;
+			engine->dictionary_worker_title = spare_title;
+			spare_text = engine->dictionary_published_subtitle;
+			engine->dictionary_published_subtitle =
+				engine->dictionary_worker_subtitle;
+			engine->dictionary_worker_subtitle = spare_text;
 			/* Wake any poll()-based consumer (daemon serve
 			 * loop) immediately. Level-triggered eventfd:
 			 * the word stays queued until drained, so a
@@ -1683,6 +1890,14 @@ launcher_search_engine *launcher_search_create_with_weights(
 	launcher_strbuf_init(&engine->web_worker_title);
 	launcher_strbuf_init(&engine->web_published_text);
 	launcher_strbuf_init(&engine->web_published_title);
+	launcher_strbuf_init(&engine->dictionary_worker_text);
+	launcher_strbuf_init(&engine->dictionary_worker_title);
+	launcher_strbuf_init(&engine->dictionary_worker_subtitle);
+	launcher_strbuf_init(&engine->dictionary_published_text);
+	launcher_strbuf_init(&engine->dictionary_published_title);
+	launcher_strbuf_init(&engine->dictionary_published_subtitle);
+	launcher_strbuf_init(&engine->dictionary_cache_term);
+	launcher_strbuf_init(&engine->dictionary_cache_subtitle);
 	engine->worker_results = calloc(max_results, sizeof(launcher_result));
 	engine->published_results =
 		calloc(max_results, sizeof(launcher_result));
@@ -1728,6 +1943,14 @@ void launcher_search_destroy(launcher_search_engine *engine)
 	launcher_strbuf_deinit(&engine->web_worker_title);
 	launcher_strbuf_deinit(&engine->web_published_text);
 	launcher_strbuf_deinit(&engine->web_published_title);
+	launcher_strbuf_deinit(&engine->dictionary_worker_text);
+	launcher_strbuf_deinit(&engine->dictionary_worker_title);
+	launcher_strbuf_deinit(&engine->dictionary_worker_subtitle);
+	launcher_strbuf_deinit(&engine->dictionary_published_text);
+	launcher_strbuf_deinit(&engine->dictionary_published_title);
+	launcher_strbuf_deinit(&engine->dictionary_published_subtitle);
+	launcher_strbuf_deinit(&engine->dictionary_cache_term);
+	launcher_strbuf_deinit(&engine->dictionary_cache_subtitle);
 	free(engine->worker_results);
 	free(engine->published_results);
 	free(engine->worker_positions);
@@ -1920,6 +2143,22 @@ bool launcher_search_set_web_fallback_enabled(launcher_search_engine *engine,
 		return false;
 	}
 	engine->web_fallback_enabled = enabled;
+	pthread_mutex_unlock(&engine->mutex);
+	return true;
+}
+
+bool launcher_search_set_dictionary_enabled(launcher_search_engine *engine,
+					    bool enabled)
+{
+	if (engine == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&engine->mutex);
+	if (engine->stopping || engine->searching) {
+		pthread_mutex_unlock(&engine->mutex);
+		return false;
+	}
+	engine->dictionary_enabled = enabled;
 	pthread_mutex_unlock(&engine->mutex);
 	return true;
 }

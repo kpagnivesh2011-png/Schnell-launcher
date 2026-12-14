@@ -46,7 +46,8 @@
  *                                string title, string subtitle,
  *                                string text (action payload: full
  *                                path for files, expression for the
- *                                calculator, search term for web)
+ *                                calculator, search term for web,
+ *                                looked-up term for dictionary)
  *                                [v1 extension, appended fields:
  *                                u32be catalogue_state, u64be
  *                                catalogue_revision, u32be
@@ -63,7 +64,9 @@
  *   ACK        daemon->client  u8 result_type, u8[3] zero padding,
  *                                string payload (calculator: exact
  *                                formatted value for the clipboard;
- *                                otherwise the launched target or "")
+ *                                dictionary: the definition, likewise
+ *                                for the clipboard; otherwise the
+ *                                launched target or "")
  *   ERROR      daemon->client  u32be error_code (launcher_ipc_error),
  *                                string human-readable message
  *   PING       client->daemon  (empty body)

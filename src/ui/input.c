@@ -299,6 +299,9 @@ void ui_input_activate_selected(launcher_ui *ui)
 	case LAUNCHER_RESULT_WEB:
 		payload = result->text; /* search term */
 		break;
+	case LAUNCHER_RESULT_DICTIONARY:
+		payload = result->text; /* looked-up term */
+		break;
 	default:
 		payload = "";
 		break;
@@ -325,8 +328,10 @@ void ui_input_handle_ack(launcher_ui *ui)
 		return;
 	}
 	ui->awaiting_ack = false;
-	if (type == LAUNCHER_RESULT_CALCULATOR) {
-		/* Calculator activation = copy the formatted value.
+	if (type == LAUNCHER_RESULT_CALCULATOR ||
+	    type == LAUNCHER_RESULT_DICTIONARY) {
+		/* Calculator/dictionary activation = copy the value
+		 * or definition carried in the ACK payload.
 		 * Offered as the Wayland selection before closing; a
 		 * compositor may drop it once this client exits (the
 		 * value is still logged to stderr for scripting). */

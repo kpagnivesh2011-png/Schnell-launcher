@@ -25,6 +25,7 @@
 #include "launcher/applications.h"
 #include "launcher/array.h"
 #include "launcher/config.h"
+#include "launcher/dictionary.h"
 #include "launcher/index_system.h"
 #include "launcher/indexer.h"
 #include "launcher/logging.h"
@@ -1658,6 +1659,7 @@ launcher_daemon_service *launcher_daemon_service_create(
 	    !launcher_search_set_calculator_enabled(service->engine, true) ||
 	    !launcher_search_set_web_fallback_enabled(service->engine,
 						      true) ||
+	    !launcher_search_set_dictionary_enabled(service->engine, true) ||
 	    !launcher_search_start(service->engine)) {
 		LAUNCHER_LOG_ERROR("daemon: search engine start failed");
 		goto fail;
@@ -2143,6 +2145,16 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 	case LAUNCHER_RESULT_CALCULATOR:
 		/* ACK payload is the exact formatted value (title). */
 		*out_payload = launcher_strdup(entry->title);
+		return *out_payload != NULL ? 1 : -1;
+	case LAUNCHER_RESULT_DICTIONARY:
+		/* ACK payload is the definition (subtitle) for the UI
+		 * to copy; status-only rows have nothing to copy. */
+		if (entry->candidate_id != LAUNCHER_DICTIONARY_ID_FOUND) {
+			return activate_error(
+				out_message, LAUNCHER_IPC_ERR_NOT_FOUND,
+				"no definition available", out_error);
+		}
+		*out_payload = launcher_strdup(entry->subtitle);
 		return *out_payload != NULL ? 1 : -1;
 	case LAUNCHER_RESULT_WEB: {
 		char *url = build_google_url_alloc(entry->text);

@@ -103,10 +103,11 @@ existing window (query untouched) instead of opening another.
 | `2+2*3`, `(1+2)^3`, `7 % 3` | A calculator result (`+ - * / % ^`, parentheses, unary signs) |
 | text with no good local match | `Search Google for "…"` as the last result |
 | `?hello` | Forces the Google result to the top; local results still search `hello` |
+| `dict serene` | First definition from your local `sdcv` dictionaries, inline at the top (local results for `serene` below); requires `sdcv` plus a StarDict dictionary installed |
 
 Enter activates the selected result: applications launch, files open with
 `xdg-open`, Google opens in your default browser, and calculator results copy
-the value. If activation fails (e.g. no browser available), the error goes to
+the value (dictionary results copy the definition the same way). If activation fails (e.g. no browser available), the error goes to
 stderr and the UI stays open so you can pick another result.
 
 ### Keybindings
@@ -203,6 +204,13 @@ For the `schnell` GUI additionally: `wayland-client`, `cairo`, `xkbcommon`,
 `freetype2`, `fontconfig`, `pixman-1`, `wayland-protocols` and
 `wayland-scanner` (all probed via pkg-config). If any are missing, `make` still
 builds the daemon, CLI and tests and prints a notice that the GUI was skipped.
+
+Optional, for the `dict <word>` inline dictionary only: `sdcv` and a
+StarDict-format dictionary (for example WordNet) under
+`/usr/share/stardict/dic` or `~/.stardict/dic`. Without them, `dict …`
+rows report that no definition is available; everything else works
+without them. (`sdcv` ≥ 0.5.2 is preferred for its JSON output; older
+versions fall back to parsing its plain-text output.)
 
 ## Building and testing
 

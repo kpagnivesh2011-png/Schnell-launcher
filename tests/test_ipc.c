@@ -586,6 +586,27 @@ static bool phase_start(phase *ph, const char *tmp_root, int phase_no,
 		if (!make_script(script, ph->fx.helium_bin_capture)) {
 			return false;
 		}
+		/* Fake sdcv: records argv, answers every lookup with
+		 * one JSON definition. */
+		{
+			char sdcv_content[1024];
+
+			snprintf(script, sizeof(script), "%s/sdcv",
+				 ph->fx.bin_dir);
+			snprintf(sdcv_content, sizeof(sdcv_content),
+				 "#!/bin/sh\n"
+				 "printf '%%s\\n' \"$@\" >> "
+				 "\"%s/sdcv.argv\"\n"
+				 "printf '%%s' '[{\"dict\":\"FakeDict\","
+				 "\"word\":\"serene\",\"definition\":"
+				 "\"\\ncalm, peaceful, and "
+				 "untroubled.\"}]'\n",
+				 ph->fx.bin_dir);
+			if (!write_file(script, sdcv_content) ||
+			    chmod(script, 0755) != 0) {
+				return false;
+			}
+		}
 	}
 
 	/* PATH for spawnp fallbacks (xdg-open, helium-browser). */
@@ -1373,6 +1394,28 @@ int main(void)
 	results = NULL;
 	count = 0;
 
+	/* Inline dictionary via fake sdcv on PATH: the row is
+	 * forced first and activation ACKs the definition. */
+	index = query_until(&ph, "dict serene", LAUNCHER_RESULT_DICTIONARY,
+			    "serene", &results, &count, &gen, 5000);
+	CHECK(index == 0);
+	if (index >= 0) {
+		CHECK(strstr(results[index].subtitle,
+			     "calm, peaceful") != NULL);
+		arc = activate_wait(&ph, gen, &results[index],
+				    (uint32_t)index, &payload, &error_code,
+				    5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL &&
+		      strcmp(payload, "calm, peaceful, and untroubled.") ==
+			      0);
+		free(payload);
+		payload = NULL;
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
 	/* Malformed frame on the wire is rejected, daemon survives. */
 	launcher_ipc_client_destroy(ph.client);
 	ph.client = NULL;
@@ -1459,6 +1502,28 @@ int main(void)
 					    &error_code, 5000);
 			CHECK(arc == 0);
 			CHECK(error_code == LAUNCHER_IPC_ERR_LAUNCH);
+			free(payload);
+			payload = NULL;
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+
+		/* Empty PATH also means no sdcv: the dict row shows
+		 * its unavailable status and activation errors
+		 * (NOT_FOUND) instead of copying anything. */
+		index = query_until(&ph, "dict nowhere",
+				    LAUNCHER_RESULT_DICTIONARY, "nowhere",
+				    &results, &count, &gen, 8000);
+		CHECK(index == 0);
+		if (index >= 0) {
+			CHECK(strstr(results[index].subtitle,
+				     "unavailable") != NULL);
+			arc = activate_wait(&ph, gen, &results[index],
+					    (uint32_t)index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 0);
+			CHECK(error_code == LAUNCHER_IPC_ERR_NOT_FOUND);
 			free(payload);
 			payload = NULL;
 		}

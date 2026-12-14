@@ -81,11 +81,12 @@ APPLICATIONS_OBJECTS := $(BUILD_DIR)/applications/desktop_entry.o \
 CALCULATOR_OBJECTS := $(BUILD_DIR)/calculator/lexer.o \
 	$(BUILD_DIR)/calculator/parser.o $(BUILD_DIR)/calculator/format.o
 WEB_OBJECTS := $(BUILD_DIR)/web/google_url.o
+DICTIONARY_OBJECTS := $(BUILD_DIR)/dictionary/dictionary.o
 
 BIN := $(BUILD_DIR)/schnelld
 CORE_OBJECTS := $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) \
 	$(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) \
-	$(WEB_OBJECTS)
+	$(WEB_OBJECTS) $(DICTIONARY_OBJECTS)
 # Test binaries also link the daemon service + IPC endpoints so
 # tests/test_ipc.c can exercise the real client/server pair.
 IPC_LINK_OBJECTS := $(BUILD_DIR)/daemon/service.o \
@@ -95,7 +96,8 @@ IPC_LINK_OBJECTS := $(BUILD_DIR)/daemon/service.o \
 TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
 	test_string_util test_logging test_time test_matcher test_search \
 	test_ranking test_indexer test_database test_watcher test_index_system \
-	test_applications test_calculator test_web test_ipc test_instance
+	test_applications test_calculator test_web test_dictionary test_ipc \
+	test_instance
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 
@@ -105,7 +107,7 @@ TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 CLI_BIN := $(BUILD_DIR)/schnell-cli
 CLI_OBJECTS := $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) \
 	$(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) \
-	$(WEB_OBJECTS)
+	$(WEB_OBJECTS) $(DICTIONARY_OBJECTS)
 
 ifeq ($(HAVE_WAYLAND),yes)
 all: $(BIN) $(CLI_BIN) $(UI_BIN)
@@ -155,7 +157,7 @@ $(PROTO_DIR)/xdg-shell-protocol.o: $(PROTO_DIR)/xdg-shell-protocol.c $(PROTO_HDR
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(UI_CFLAGS) -MMD -MP -MF $(@:%.o=%.d) -c $< -o $@
 
-$(UI_BIN): $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
+$(UI_BIN): $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(INSTANCE_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(INSTANCE_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -o $@ $(UI_LIBS) $(LDLIBS)
 
@@ -176,9 +178,9 @@ $(BUILD_DIR)/vendor/%.o: vendor/%.c | $(BUILD_DIR)
 	mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(VENDOR_CFLAGS) -MMD -MP -MF $(@:%.o=%.d) -c $< -o $@
 
-$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) $(IPC_LINK_OBJECTS) | $(BUILD_DIR)
+$(TEST_BINS): $(BUILD_DIR)/%: tests/%.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) $(DICTIONARY_OBJECTS) $(IPC_LINK_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) $(IPC_LINK_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/$*.c $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) $(INDEXER_OBJECTS) $(APPLICATIONS_OBJECTS) $(CALCULATOR_OBJECTS) $(WEB_OBJECTS) $(DICTIONARY_OBJECTS) $(IPC_LINK_OBJECTS) -MMD -MP -MF $(BUILD_DIR)/$*.d -o $@ $(LDLIBS)
 
 $(BUILD_DIR):
 	mkdir -p $@

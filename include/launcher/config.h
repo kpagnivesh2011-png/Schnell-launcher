@@ -31,6 +31,12 @@
  * well below one relevance point for the same reason (§3.7).
  */
 #define LAUNCHER_RANK_PREFIX_BONUS 5.0
+/* A name field that starts with the whole query (offset 0) beats a
+ * mid-field token-prefix match ("PPSSPP" for "pp" over
+ * "sh_...PP....out"). Smaller than the token-exact bonus and never
+ * stacked with it (the better of the two applies): an exact token
+ * at a field start is one alignment signal, not two. */
+#define LAUNCHER_RANK_STARTS_WITH_BONUS 2.0
 /* A whole token in a name field (title/basename) equal to the query
  * ("Code" in "T3 Code", "Terminal" in Foot's generic name) beats a
  * mere token prefix ("terminals", "modules"). */
@@ -41,6 +47,8 @@
 #define LAUNCHER_RANK_TYPE_BONUS_DIRECTORY 0.6
 #define LAUNCHER_RANK_TYPE_BONUS_CALCULATOR 1.5
 #define LAUNCHER_RANK_TYPE_BONUS_WEB 0.0 /* web is grouped last anyway */
+#define LAUNCHER_RANK_TYPE_BONUS_DICTIONARY \
+	1.5 /* explicit "dict " prefix is forced first anyway */
 #define LAUNCHER_RANK_MAX_USAGE_BOOST 0.25
 #define LAUNCHER_RANK_RECENCY_HALF_LIFE_SECONDS 604800 /* 7 days */
 

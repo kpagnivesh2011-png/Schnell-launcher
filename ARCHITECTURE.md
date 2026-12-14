@@ -47,6 +47,9 @@ src/calculator/     lexer.c, parser.c (bounded recursive descent),
                     format.c (%.15g result formatting)
 src/web/            google_url.c (percent-encoded URL building,
                     explicit-`?` detection, xdg-open spawning)
+src/dictionary/     dictionary.c ("dict " prefix detection, one
+                    bounded sdcv subprocess lookup, JSON/plain
+                    output parsing)
 src/daemon/         schnelld: main.c (entry/options), service.c
                     (index+apps+engine wiring, activation dispatch),
                     ipc_server.c (socket accept/serve loop)
@@ -161,6 +164,37 @@ UTF-8 byte-wise). There are no network requests and no suggestions while typing.
   activation by both the CLI harness and the daemon.
 
 Covered by `tests/test_web.c`.
+
+### Inline dictionary (`src/dictionary/`)
+
+`launcher/dictionary.h` powers `dict <word>` queries: optional leading
+spaces, case-insensitive `dict` plus whitespace, then the term (which may
+be a phrase). With dictionary results enabled
+(`launcher_search_set_dictionary_enabled`), the engine searches locals for
+the stripped term, suppresses calculator/web synthesis, and forces one
+DICTIONARY result to the front whose subtitle is the first definition —
+or an explanatory line when `sdcv` or the entry is unavailable.
+
+- Exactly one short-lived subprocess per lookup, on the search worker:
+  `sdcv -n -e -j --utf8-output -- <term>` (`posix_spawnp`, argv only,
+  term as a single entry after `--`, stdout on a pipe capped at 64 KiB,
+  stderr to `/dev/null`). No shell, no network, and normal queries never
+  spawn anything.
+- The pipe is polled in 10 ms slices checking the engine generation and
+  a 2 s deadline; a stale or timed-out lookup kills and reaps the child.
+  A one-entry term→subtitle cache avoids respawning for identical
+  re-queries (catalogue refreshes, backspace-and-retype).
+- Output parsing takes the first definition from sdcv's JSON form
+  (`-j`), with a plain-text fallback for older sdcv; definitions are
+  whitespace-collapsed to one line and capped at 1024 bytes. An empty
+  JSON array is "not found" even though sdcv exits nonzero.
+- Activation copies the definition through the same ACK/clipboard path
+  as the calculator; status-only rows (no `sdcv`, no entry, timeout)
+  error with the UI staying open.
+
+Covered by `tests/test_dictionary.c` (prefix rules, parser fixtures,
+fake-`sdcv` argv/timeout/stale-kill/missing-binary checks, engine
+integration) and the dictionary cases in `tests/test_ipc.c`.
 
 ## Indexing
 
@@ -292,6 +326,7 @@ Activation is dispatched **on the daemon** against its own cached last-results:
 | File / directory | `posix_spawnp xdg-open` (argv only) |
 | Calculator | ACK carrying the exact formatted value, for the UI to copy |
 | Web | `launcher_web_open_url` (`xdg-open`, argv only, http(s)-validated) |
+| Dictionary | ACK carrying the definition (subtitle), for the UI to copy; status-only rows error |
 
 Stale or unknown activations get an ERROR reply. The URL is never part of a
 shell string, and nothing is opened while typing.

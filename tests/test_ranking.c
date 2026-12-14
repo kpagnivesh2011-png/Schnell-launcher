@@ -131,6 +131,39 @@ static void test_tiers_and_types(void)
 	launcher_search_destroy(engine);
 }
 
+/* A candidate whose name starts with the query (whole-field
+ * prefix) must outrank one that merely contains the query at a
+ * mid-field token start, even when the latter earns the
+ * token-exact bonus (the "PPSSPP vs sh_...PP....out" case). */
+static void test_field_start_priority(void)
+{
+	static const launcher_candidate cands[] = {
+		{.id = 50, .text = "sh_26e5d8b270015PP1ygui5bcrXF.out",
+		 .title = "sh_26e5d8b270015PP1ygui5bcrXF.out",
+		 .type = LAUNCHER_RESULT_FILE},
+		{.id = 51, .text = "PPSSPP", .title = "PPSSPP",
+		 .subtitle = "A PlayStation Portable emulator",
+		 .type = LAUNCHER_RESULT_APPLICATION},
+		{.id = 52, .text = "ppc_wrappers", .title = "ppc_wrappers",
+		 .type = LAUNCHER_RESULT_DIRECTORY},
+	};
+	launcher_result results[MAXR];
+	size_t count;
+	launcher_search_engine *engine = make_engine(NULL, cands, 3);
+
+	if (engine == NULL) {
+		return;
+	}
+	count = run_query(engine, "pp", results);
+	CHECK(count == 3);
+	if (count == 3) {
+		CHECK(results[0].candidate_id == 51);
+		CHECK(results[1].candidate_id == 52);
+		CHECK(results[2].candidate_id == 50);
+	}
+	launcher_search_destroy(engine);
+}
+
 static void test_path_and_name_relevance(void)
 {
 	static const launcher_candidate cands[] = {
@@ -697,6 +730,7 @@ static void test_benchmark_regression(void)
 int main(void)
 {
 	test_tiers_and_types();
+	test_field_start_priority();
 	test_path_and_name_relevance();
 	test_calculator_and_web_priorities();
 	test_usage_is_bounded_tiebreak();
