@@ -61,6 +61,11 @@
  *                                string payload (calculator: the
  *                                formatted value to copy; web: the
  *                                search term; files/apps: may be "")
+ *                                [v1 extension, appended fields:
+ *                                u8 activation_action
+ *                                (launcher_activation_action;
+ *                                absent = NORMAL — receivers must
+ *                                tolerate it being absent)]
  *   ACK        daemon->client  u8 result_type, u8[3] zero padding,
  *                                string payload (calculator: exact
  *                                formatted value for the clipboard;
@@ -131,6 +136,19 @@ typedef enum {
 	LAUNCHER_IPC_ERR_LAUNCH = 4,	/* activation spawn failed */
 	LAUNCHER_IPC_ERR_INTERNAL = 5
 } launcher_ipc_error;
+
+/* Activation flavour carried by the ACTIVATE v1 extension byte.
+ * NORMAL is plain (Enter) activation. SECONDARY is the alternate
+ * activation (Alt+Space in the UI); the daemon dispatches it by
+ * result type: applications open on the workspace below via
+ * niri, files/directories open their containing folder, and the
+ * synthesized types (calculator/web/dictionary) reject it. An
+ * absent byte means NORMAL (older clients). */
+typedef enum {
+	LAUNCHER_ACTIVATION_NORMAL = 0,
+	LAUNCHER_ACTIVATION_SECONDARY,
+	LAUNCHER_ACTIVATION_COUNT /* sentinel, not a real action */
+} launcher_activation_action;
 
 /*
  * One result entry as sent in RESULTS (and received by the client):
@@ -284,11 +302,20 @@ bool launcher_ipc_client_disconnected(const launcher_ipc_client *client);
 bool launcher_ipc_client_send_query(launcher_ipc_client *client,
 				    uint64_t generation, const char *text);
 
-/* Queue an ACTIVATE for result `index` of generation `generation`. */
+/* Queue an ACTIVATE for result `index` of generation `generation`
+ * (legacy wire shape: no action extension byte, i.e. NORMAL). */
 bool launcher_ipc_client_send_activate(launcher_ipc_client *client,
 				       uint64_t generation,
 				       const launcher_ipc_result *result,
 				       uint32_t index, const char *payload);
+
+/* Queue an ACTIVATE carrying an explicit launcher_activation_action
+ * extension byte after the payload. False for an out-of-range
+ * action, exactly as send_activate is for its other bad inputs. */
+bool launcher_ipc_client_send_activate_with_action(
+	launcher_ipc_client *client, uint64_t generation,
+	const launcher_ipc_result *result, uint32_t index,
+	const char *payload, launcher_activation_action action);
 
 /* Queue a PING (STATUS reply lands in the status slot). */
 bool launcher_ipc_client_send_ping(launcher_ipc_client *client);

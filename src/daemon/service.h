@@ -81,12 +81,18 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
  * other types get the launched target or ""). On failure returns
  * 0 with *out_error set to a launcher_ipc_error code and
  * *out_message owned.
+ *
+ * `action` is the wire activation flavour: NORMAL is plain
+ * activation. SECONDARY (Alt+Space) opens applications on the
+ * workspace below via niri, files/directories at their
+ * containing folder, and is rejected for the synthesized types.
  */
 int launcher_daemon_service_activate(launcher_daemon_service *service,
 				     uint64_t client_generation,
 				     launcher_result_type type,
 				     uint32_t index, uint64_t candidate_id,
 				     const char *payload,
+				     launcher_activation_action action,
 				     launcher_result_type *out_type,
 				     char **out_payload, uint32_t *out_error,
 				     char **out_message);

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "launcher/array.h"
 #include "launcher/common.h"
@@ -148,6 +149,15 @@ bool launcher_applications_register_into_engine(launcher_applications *index,
 bool launcher_application_launch(const launcher_application *application,
 				 const char *target,
 				 const launcher_application_launch_options *options);
+
+/* As launcher_application_launch, but when the spawn succeeds and
+ * out_pid is non-NULL, *out_pid receives the spawned child's pid
+ * so callers can correlate the child with the window it maps
+ * (e.g. polling the compositor for the new window). The child is
+ * not waited for, exactly as for launch. */
+bool launcher_application_launch_with_pid(
+	const launcher_application *application, const char *target,
+	const launcher_application_launch_options *options, pid_t *out_pid);
 
 /* Launch one desktop action of an application by action id. */
 bool launcher_application_launch_action(

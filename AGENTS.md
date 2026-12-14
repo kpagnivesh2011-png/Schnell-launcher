@@ -185,14 +185,23 @@ Query lifecycle (live per keystroke, never Enter-to-search, never debounced):
    stale generations/unknown results get `ERROR`. Calculator and dictionary
    activation return the value/definition in the `ACK` payload for the UI to
    copy to the Wayland selection (also printed to stderr; on niri the selection
-   may not survive client exit).
+   may not survive client exit). An `ACTIVATE` may carry the v1 action
+   extension byte (`LAUNCHER_ACTIVATION_SECONDARY`, Alt+Space): applications
+   launch, then the daemon polls `niri msg -j windows` for the new window
+   (spawned pid, then app_id) and moves it to the workspace below via
+   sequenced `niri msg` calls (pipe-EOF completion — niri has no
+   spawn-to-workspace action, and focusing below *before* launching proved
+   racy for slow-mapping apps whose windows appear after the UI closes),
+   files/directories open their containing folder, synthesized types get
+   `ERROR`.
 
 IPC (`include/launcher/ipc.h` is normative): length-prefixed frames, protocol
 v1, hard bounds (256 KiB frame, 4 KiB query, 16 KiB string, 32 results on the
 wire; daemon serves 8). Socket: `$LAUNCHER_SOCK`, else
 `$XDG_RUNTIME_DIR/launcher.sock`, else `/tmp/launcher-<uid>.sock`; created
 mode 0700. Messages: `HELLO/HELLO_ACK`, `QUERY`, `RESULTS` (+ v1 catalogue
-completeness extension), `ACTIVATE → ACK/ERROR`, `PING → STATUS`. Receivers
+completeness extension), `ACTIVATE` (+ v1 activation-action extension)
+`→ ACK/ERROR`, `PING → STATUS`. Receivers
 must tolerate the trailing extension fields being absent.
 
 Result types (`launcher_result_type`, order is part of the wire format —

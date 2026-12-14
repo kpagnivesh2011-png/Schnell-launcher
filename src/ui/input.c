@@ -281,10 +281,12 @@ void ui_input_apply_results(launcher_ui *ui, uint64_t generation,
 	ui_render_invalidate(ui);
 }
 
-void ui_input_activate_selected(launcher_ui *ui)
+static void activate_selected_action(launcher_ui *ui,
+				     launcher_activation_action action)
 {
 	const launcher_ipc_result *result;
 	const char *payload = "";
+	bool sent;
 
 	if (ui->awaiting_ack || ui->result_count == 0 ||
 	    ui->results_generation != ui->latest_generation ||
@@ -306,15 +308,32 @@ void ui_input_activate_selected(launcher_ui *ui)
 		payload = "";
 		break;
 	}
-	if (!launcher_ipc_client_send_activate(
-		    ui->ipc, ui->results_generation, result,
-		    (uint32_t)ui->selected, payload)) {
+	if (action == LAUNCHER_ACTIVATION_SECONDARY) {
+		sent = launcher_ipc_client_send_activate_with_action(
+			ui->ipc, ui->results_generation, result,
+			(uint32_t)ui->selected, payload, action);
+	} else {
+		sent = launcher_ipc_client_send_activate(
+			ui->ipc, ui->results_generation, result,
+			(uint32_t)ui->selected, payload);
+	}
+	if (!sent) {
 		LAUNCHER_LOG_ERROR("ui: activation request failed to send");
 		return;
 	}
 	ui->awaiting_ack = true;
-	LAUNCHER_LOG_INFO("ui: activating result %zu (type=%d)",
-			  ui->selected, (int)result->type);
+	LAUNCHER_LOG_INFO("ui: activating result %zu (type=%d action=%d)",
+			  ui->selected, (int)result->type, (int)action);
+}
+
+void ui_input_activate_selected(launcher_ui *ui)
+{
+	activate_selected_action(ui, LAUNCHER_ACTIVATION_NORMAL);
+}
+
+void ui_input_activate_selected_alternate(launcher_ui *ui)
+{
+	activate_selected_action(ui, LAUNCHER_ACTIVATION_SECONDARY);
 }
 
 void ui_input_handle_ack(launcher_ui *ui)

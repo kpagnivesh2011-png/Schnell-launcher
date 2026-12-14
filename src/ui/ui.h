@@ -202,6 +202,7 @@ void ui_input_move_selection_clamped(launcher_ui *ui, int delta);
 void ui_input_apply_results(launcher_ui *ui, uint64_t generation,
 			     launcher_ipc_result *results, size_t count);
 void ui_input_activate_selected(launcher_ui *ui);
+void ui_input_activate_selected_alternate(launcher_ui *ui);
 void ui_input_handle_ack(launcher_ui *ui);
 void ui_input_handle_error(launcher_ui *ui);
 void ui_input_handle_ipc(launcher_ui *ui); /* results/ack/error slots */

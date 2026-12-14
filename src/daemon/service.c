@@ -9,7 +9,9 @@
 #include "service.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <malloc.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -17,9 +19,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "launcher/applications.h"
@@ -32,6 +36,7 @@
 #include "launcher/memory.h"
 #include "launcher/search.h"
 #include "launcher/strbuf.h"
+#include "launcher/time_util.h"
 #include "launcher/web.h"
 
 extern char **environ;
@@ -305,6 +310,384 @@ static bool open_with_default_app(const char *path)
 	char *const argv[] = {(char *)"xdg-open", (char *)path, NULL};
 
 	return spawn_argv0("xdg-open", argv);
+}
+
+/* Run a niri msg command to completion, capturing its combined
+ * stdout+stderr (up to `cap` bytes) into the caller's initialized
+ * strbuf. The daemon ignores SIGCHLD (children auto-reap, so
+ * waitpid status is unavailable once the pipe drains — verified:
+ * it returns ECHILD), hence completion is signalled by pipe EOF
+ * within a 2 s deadline (the dictionary lookup's pattern) and
+ * success is interpreted from the captured output by the caller:
+ * `niri msg action` prints nothing on success and an
+ * "Error: ..." report on failure; `niri msg -j windows` prints a
+ * JSON array (verified on niri 26.04). argv only, never a shell.
+ * False when the command cannot spawn (e.g. niri not on PATH),
+ * the socket is unreachable (surfaces as captured error output
+ * or a parse failure at the caller), or the deadline passes. */
+static bool niri_run_capture(char *const argv[], launcher_strbuf *output,
+			     size_t cap)
+{
+	int pipe_fds[2] = {-1, -1};
+	posix_spawn_file_actions_t actions;
+	pid_t pid = 0;
+	launcher_time_point started;
+	bool timed_out = false;
+	bool eof = false;
+
+	/* pipe2() is unavailable under the project's feature macros;
+	 * pipe + FD_CLOEXEC on both ends is the equivalent. */
+	if (pipe(pipe_fds) != 0 ||
+	    fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+	    fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+		if (pipe_fds[0] >= 0) {
+			close(pipe_fds[0]);
+		}
+		if (pipe_fds[1] >= 0) {
+			close(pipe_fds[1]);
+		}
+		return false;
+	}
+	if (posix_spawn_file_actions_init(&actions) != 0) {
+		close(pipe_fds[0]);
+		close(pipe_fds[1]);
+		return false;
+	}
+	(void)posix_spawn_file_actions_adddup2(&actions, pipe_fds[1],
+					       STDOUT_FILENO);
+	(void)posix_spawn_file_actions_adddup2(&actions, pipe_fds[1],
+					       STDERR_FILENO);
+	(void)posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+	(void)posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+	{
+		int spawn_rc = posix_spawnp(&pid, argv[0], &actions, NULL,
+					    argv, environ);
+
+		if (spawn_rc != 0) {
+			(void)posix_spawn_file_actions_destroy(&actions);
+			close(pipe_fds[0]);
+			close(pipe_fds[1]);
+			LAUNCHER_LOG_ERROR("service: failed to run %s: %s",
+					   argv[0], strerror(spawn_rc));
+			return false;
+		}
+	}
+	(void)posix_spawn_file_actions_destroy(&actions);
+	close(pipe_fds[1]);
+	started = launcher_time_now();
+	while (!eof) {
+		struct pollfd pfd;
+		char chunk[512];
+		ssize_t got;
+		int rc;
+
+		pfd.fd = pipe_fds[0];
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 50);
+		if (rc < 0 && errno != EINTR) {
+			break;
+		}
+		if (rc > 0 &&
+		    (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+			got = read(pipe_fds[0], chunk, sizeof(chunk));
+			if (got > 0) {
+				if (output->len < cap) {
+					size_t room = cap - output->len;
+					size_t take =
+						(size_t)got < room
+							? (size_t)got
+							: room;
+
+					(void)launcher_strbuf_append_n(
+						output, chunk, take);
+				}
+			} else if (got == 0) {
+				eof = true;
+			} else if (errno != EINTR && errno != EAGAIN) {
+				break;
+			}
+		}
+		if (!eof && !timed_out &&
+		    launcher_time_elapsed_ns(started,
+					     launcher_time_now()) /
+				    INT64_C(1000000) >
+			    2000) {
+			timed_out = true;
+			(void)kill(pid, SIGKILL);
+		}
+	}
+	close(pipe_fds[0]);
+	if (!eof) {
+		(void)kill(pid, SIGKILL);
+	}
+	{
+		/* Best-effort reap (with SIGCHLD ignored this is
+		 * normally ECHILD and the status is gone; the
+		 * caller judges success from the output). */
+		int status = 0;
+
+		(void)waitpid(pid, &status, WNOHANG);
+	}
+	return eof && !timed_out;
+}
+
+/* Run a `niri msg action ...` command; success is a silent,
+ * drained pipe (see niri_run_capture). Logs the captured
+ * output on failure. */
+static bool niri_action_ok(char *const argv[])
+{
+	launcher_strbuf output = {0};
+	bool completed;
+	bool ok;
+
+	launcher_strbuf_init(&output);
+	completed = niri_run_capture(argv, &output, 4096);
+	ok = completed && output.len == 0;
+	if (!ok) {
+		LAUNCHER_LOG_ERROR("service: niri command failed: %s",
+				   launcher_strbuf_cstr(&output));
+	}
+	launcher_strbuf_deinit(&output);
+	return ok;
+}
+
+/* One window row parsed from `niri msg -j windows`. The core
+ * links no JSON library, so parsing is a tolerant scan for the
+ * fields niri emits per window object (in order: "id", "title",
+ * "app_id", "pid", ...). A title containing a literal
+ * "\"app_id\"" sequence would confuse it; that only occurs in
+ * self-inflicted adversarial titles. */
+typedef struct {
+	uint64_t id;
+	uint64_t pid;
+	uint64_t workspace_id;
+	char app_id[128];
+} niri_window_info;
+
+static const char *find_last_before(const char *begin, const char *end,
+				    const char *needle)
+{
+	const char *hit = NULL;
+	const char *cursor = begin;
+	size_t needle_len = strlen(needle);
+
+	while (cursor < end) {
+		const char *found = strstr(cursor, needle);
+
+		if (found == NULL || found >= end) {
+			break;
+		}
+		hit = found;
+		cursor = found + needle_len;
+	}
+	return hit;
+}
+
+static bool parse_u64_after(const char *p, uint64_t *out)
+{
+	unsigned long long value;
+	char *endp = NULL;
+
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	value = strtoull(p, &endp, 10);
+	if (endp == p) {
+		return false;
+	}
+	*out = (uint64_t)value;
+	return true;
+}
+
+static size_t parse_niri_windows(const char *json,
+				 niri_window_info *windows, size_t capacity)
+{
+	static const char app_id_key[] = "\"app_id\"";
+	const char *cursor = json;
+	size_t count = 0;
+
+	while (count < capacity) {
+		const char *hit = strstr(cursor, app_id_key);
+		const char *p;
+		const char *id_hit;
+		const char *pid_hit;
+		const char *next_hit;
+		niri_window_info *window;
+		size_t app_len = 0;
+
+		if (hit == NULL) {
+			break;
+		}
+		p = hit + strlen(app_id_key);
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p != ':') {
+			cursor = hit + 1;
+			continue;
+		}
+		p++;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p != '"') {
+			cursor = hit + 1;
+			continue;
+		}
+		p++;
+		window = &windows[count];
+		window->id = 0;
+		window->pid = 0;
+		window->workspace_id = 0;
+		window->app_id[0] = '\0';
+		while (*p != '\0' && *p != '"') {
+			char c = *p++;
+
+			if (c == '\\' && *p != '\0') {
+				c = *p++;
+			}
+			if (app_len + 1 < sizeof(window->app_id)) {
+				window->app_id[app_len++] = c;
+			}
+		}
+		if (*p != '"') {
+			break;
+		}
+		window->app_id[app_len] = '\0';
+		p++;
+		id_hit = find_last_before(json, hit, "\"id\":");
+		if (id_hit != NULL) {
+			(void)parse_u64_after(id_hit + 5, &window->id);
+		}
+		pid_hit = strstr(p, "\"pid\":");
+		next_hit = strstr(p, app_id_key);
+		if (pid_hit != NULL && (next_hit == NULL ||
+					pid_hit < next_hit)) {
+			(void)parse_u64_after(pid_hit + 6, &window->pid);
+		}
+		pid_hit = strstr(p, "\"workspace_id\":");
+		if (pid_hit != NULL && (next_hit == NULL ||
+					pid_hit < next_hit)) {
+			(void)parse_u64_after(pid_hit + 15,
+					      &window->workspace_id);
+		}
+		count++;
+		cursor = p;
+	}
+	return count;
+}
+
+/* Snapshot the current window list. False when niri cannot be
+ * run at all; a reached-but-unparseable reply is also false
+ * (success output is a JSON array, starting with '['). */
+static bool niri_list_windows(niri_window_info *windows, size_t capacity,
+			      size_t *out_count)
+{
+	char *const argv[] = {(char *)"niri", (char *)"msg", (char *)"-j",
+			      (char *)"windows", NULL};
+	launcher_strbuf output = {0};
+	bool completed;
+	bool ok;
+
+	*out_count = 0;
+	launcher_strbuf_init(&output);
+	completed = niri_run_capture(argv, &output, 65536);
+	ok = completed && output.len > 0 &&
+	     launcher_strbuf_cstr(&output)[0] == '[';
+	if (ok) {
+		*out_count = parse_niri_windows(launcher_strbuf_cstr(&output),
+						windows, capacity);
+	} else if (completed) {
+		LAUNCHER_LOG_ERROR("service: unexpected niri windows "
+				   "reply: %s",
+				   launcher_strbuf_cstr(&output));
+	}
+	launcher_strbuf_deinit(&output);
+	return ok;
+}
+
+/* One workspace row parsed from `niri msg -j workspaces`
+ * (per object, in order: "id", "idx", ..., "is_focused"; same
+ * tolerant-scan approach as parse_niri_windows). */
+typedef struct {
+	uint64_t id;
+	uint64_t idx;
+	bool is_focused;
+} niri_workspace_info;
+
+static size_t parse_niri_workspaces(const char *json,
+				    niri_workspace_info *workspaces,
+				    size_t capacity)
+{
+	static const char idx_key[] = "\"idx\":";
+	const char *cursor = json;
+	size_t count = 0;
+
+	while (count < capacity) {
+		const char *hit = strstr(cursor, idx_key);
+		const char *id_hit;
+		const char *next_hit;
+		const char *focused_hit;
+		niri_workspace_info *workspace;
+
+		if (hit == NULL) {
+			break;
+		}
+		workspace = &workspaces[count];
+		workspace->id = 0;
+		workspace->idx = 0;
+		workspace->is_focused = false;
+		(void)parse_u64_after(hit + 6, &workspace->idx);
+		id_hit = find_last_before(json, hit, "\"id\":");
+		if (id_hit != NULL) {
+			(void)parse_u64_after(id_hit + 5, &workspace->id);
+		}
+		next_hit = strstr(hit + 6, idx_key);
+		focused_hit = strstr(hit + 6, "\"is_focused\":");
+		if (focused_hit != NULL &&
+		    (next_hit == NULL || focused_hit < next_hit)) {
+			const char *value = focused_hit + 13;
+
+			while (*value == ' ' || *value == '\t') {
+				value++;
+			}
+			workspace->is_focused =
+				strncmp(value, "true", 4) == 0;
+		}
+		count++;
+		cursor = hit + 6;
+	}
+	return count;
+}
+
+/* Snapshot the current workspace list (same success shape as
+ * niri_list_windows). */
+static bool niri_list_workspaces(niri_workspace_info *workspaces,
+				 size_t capacity, size_t *out_count)
+{
+	char *const argv[] = {(char *)"niri", (char *)"msg", (char *)"-j",
+			      (char *)"workspaces", NULL};
+	launcher_strbuf output = {0};
+	bool completed;
+	bool ok;
+
+	*out_count = 0;
+	launcher_strbuf_init(&output);
+	completed = niri_run_capture(argv, &output, 65536);
+	ok = completed && output.len > 0 &&
+	     launcher_strbuf_cstr(&output)[0] == '[';
+	if (ok) {
+		*out_count =
+			parse_niri_workspaces(launcher_strbuf_cstr(&output),
+					      workspaces, capacity);
+	} else if (completed) {
+		LAUNCHER_LOG_ERROR("service: unexpected niri workspaces "
+				   "reply: %s",
+				   launcher_strbuf_cstr(&output));
+	}
+	launcher_strbuf_deinit(&output);
+	return ok;
 }
 
 static char *build_google_url_alloc(const char *term)
@@ -2050,11 +2433,284 @@ static int activate_error(char **out_message, uint32_t code,
 	return 0;
 }
 
+static const launcher_application *find_application_by_candidate_id(
+	launcher_daemon_service *service, uint64_t candidate_id)
+{
+	size_t i;
+
+	for (i = 0; i < launcher_applications_count(service->apps); i++) {
+		const launcher_application *record =
+			launcher_applications_get(service->apps, i);
+
+		if (record != NULL && record->desktop_id != NULL &&
+		    hash_desktop_id(record->desktop_id) == candidate_id) {
+			return record;
+		}
+	}
+	return NULL;
+}
+
+static bool window_id_seen(const niri_window_info *windows, size_t count,
+			   uint64_t id)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (windows[i].id == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Find the spawned app's window in a snapshot: spawned pid
+ * first, then app_id among windows not in the before-snapshot. */
+static bool match_new_window(const niri_window_info *windows, size_t count,
+			     const niri_window_info *before,
+			     size_t before_count, pid_t app_pid,
+			     const char *expected_app_id,
+			     niri_window_info *out_match)
+{
+	size_t i;
+
+	if (app_pid > 0) {
+		for (i = 0; i < count; i++) {
+			if (windows[i].pid == (uint64_t)app_pid) {
+				*out_match = windows[i];
+				return true;
+			}
+		}
+	}
+	for (i = 0; i < count; i++) {
+		if (strcmp(windows[i].app_id, expected_app_id) == 0 &&
+		    !window_id_seen(before, before_count, windows[i].id)) {
+			*out_match = windows[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Alternate activation for an application: launch it, poll for
+ * its window, move that window to the workspace below the spawn
+ * workspace, and focus there. Focusing the workspace below
+ * before launching proved racy in practice (verified live with
+ * PPSSPP on niri 26.04): slow-starting apps map 1-2 s after
+ * spawn, by when the UI has closed on ACK and keyboard focus
+ * has fallen back to the original workspace, so the window
+ * lands where the user started; SDL window recreation during
+ * startup can also skip the focused workspace entirely. Moving
+ * the mapped window is deterministic regardless of map timing.
+ * The window is matched by spawned pid first, then by app_id
+ * (desktop id without the ".desktop" suffix) among windows not
+ * present before the spawn. The match must be stable (same
+ * window id continuously for 1.5 s) before moving: some apps
+ * (SDL especially) destroy and recreate their startup window,
+ * and moving the first incarnation leaves focus to drift when
+ * it dies. move-window-to-workspace-down creates the workspace
+ * below when the spawn workspace is the last one. The view is
+ * then put on the window's workspace by explicit index —
+ * never a blind focus-workspace-down, because the move already
+ * switches the focused workspace in niri and a further step
+ * down overshoots by one (verified live). Overall polling is
+ * bounded at 8 s; a windowless or slower app errors here (the
+ * UI stays open; the app may still appear on the spawn
+ * workspace afterwards). */
+static int activate_application_secondary(launcher_daemon_service *service,
+					  cached_result *entry,
+					  char **out_payload,
+					  uint32_t *out_error,
+					  char **out_message)
+{
+	const launcher_application *record =
+		find_application_by_candidate_id(service, entry->candidate_id);
+	niri_window_info before[128];
+	niri_window_info now[128];
+	size_t before_count = 0;
+	size_t now_count = 0;
+	char expected_app_id[128];
+	char id_arg[32];
+	pid_t app_pid = 0;
+	uint64_t window_id = 0;
+	launcher_time_point started;
+	launcher_time_point candidate_since;
+	bool stable = false;
+
+	if (record == NULL) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_NOT_FOUND,
+				      "application not found", out_error);
+	}
+	if (!record->available) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_LAUNCH,
+				      "failed to launch application",
+				      out_error);
+	}
+	{
+		size_t len = strlen(record->desktop_id);
+
+		if (len > 8 &&
+		    strcmp(record->desktop_id + len - 8, ".desktop") == 0) {
+			len -= 8;
+		}
+		if (len >= sizeof(expected_app_id)) {
+			len = sizeof(expected_app_id) - 1;
+		}
+		memcpy(expected_app_id, record->desktop_id, len);
+		expected_app_id[len] = '\0';
+	}
+	if (!niri_list_windows(before, 128, &before_count)) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_LAUNCH,
+				      "failed to reach niri for a new "
+				      "workspace",
+				      out_error);
+	}
+	if (!launcher_application_launch_with_pid(record, NULL, NULL,
+						  &app_pid)) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_LAUNCH,
+				      "failed to launch application",
+				      out_error);
+	}
+	started = launcher_time_now();
+	candidate_since = started;
+	while (!stable) {
+		niri_window_info match;
+		launcher_time_point now_point = launcher_time_now();
+		bool have = niri_list_windows(now, 128, &now_count) &&
+			    match_new_window(now, now_count, before,
+					     before_count, app_pid,
+					     expected_app_id, &match);
+
+		if (have) {
+			if (match.id != window_id) {
+				window_id = match.id;
+				candidate_since = now_point;
+			} else if (launcher_time_elapsed_ns(candidate_since,
+							    now_point) /
+					   INT64_C(1000000) >=
+				   1500) {
+				stable = true;
+				break;
+			}
+		} else {
+			window_id = 0;
+		}
+		if (launcher_time_elapsed_ns(started, now_point) /
+			    INT64_C(1000000) >
+		    8000) {
+			break;
+		}
+		{
+			struct timespec pause = {0, 100 * 1000 * 1000};
+
+			nanosleep(&pause, NULL);
+		}
+	}
+	if (window_id == 0) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_LAUNCH,
+				      "application window did not appear "
+				      "in time",
+				      out_error);
+	}
+	snprintf(id_arg, sizeof(id_arg), "%llu",
+		 (unsigned long long)window_id);
+	{
+		char *const focus_argv[] = {(char *)"niri",
+					    (char *)"msg",
+					    (char *)"action",
+					    (char *)"focus-window",
+					    (char *)"--id", id_arg, NULL};
+		char *const move_argv[] = {
+			(char *)"niri", (char *)"msg", (char *)"action",
+			(char *)"move-window-to-workspace-down", NULL};
+
+		if (!niri_action_ok(focus_argv) ||
+		    !niri_action_ok(move_argv)) {
+			return activate_error(out_message,
+					      LAUNCHER_IPC_ERR_LAUNCH,
+					      "failed to move application "
+					      "to a new workspace",
+					      out_error);
+		}
+	}
+	/* Put the view on the window's workspace by explicit
+	 * index. The move above already switches the focused
+	 * workspace in niri, so a blind focus-workspace-down
+	 * would overshoot by one (verified live: window on W2,
+	 * view on W3); focusing the window's own workspace index
+	 * is correct under either move semantics. Poll briefly:
+	 * the window may be mid-recreation right after the move. */
+	{
+		launcher_time_point place_started = launcher_time_now();
+		bool placed = false;
+
+		while (!placed) {
+			niri_window_info current;
+			niri_workspace_info workspaces[64];
+			size_t workspace_count = 0;
+			size_t i;
+
+			if (niri_list_windows(now, 128, &now_count) &&
+			    match_new_window(now, now_count, before,
+					     before_count, app_pid,
+					     expected_app_id, &current) &&
+			    niri_list_workspaces(workspaces, 64,
+						 &workspace_count)) {
+				for (i = 0; i < workspace_count; i++) {
+					if (workspaces[i].id ==
+					    current.workspace_id) {
+						char idx_arg[32];
+						char *const focus_ws_argv[] = {
+							(char *)"niri",
+							(char *)"msg",
+							(char *)"action",
+							(char *)"focus-workspace",
+							idx_arg, NULL};
+
+						snprintf(idx_arg,
+							 sizeof(idx_arg),
+							 "%llu",
+							 (unsigned long long)
+								 workspaces[i]
+									 .idx);
+						placed = niri_action_ok(
+							focus_ws_argv);
+						break;
+					}
+				}
+			}
+			if (placed) {
+				break;
+			}
+			if (launcher_time_elapsed_ns(place_started,
+						     launcher_time_now()) /
+				    INT64_C(1000000) >
+			    2000) {
+				break;
+			}
+			{
+				struct timespec pause = {0, 100 * 1000 * 1000};
+
+				nanosleep(&pause, NULL);
+			}
+		}
+		if (!placed) {
+			return activate_error(out_message,
+					      LAUNCHER_IPC_ERR_LAUNCH,
+					      "failed to move application "
+					      "to a new workspace",
+					      out_error);
+		}
+	}
+	*out_payload = launcher_strdup(record->desktop_id);
+	return *out_payload != NULL ? 1 : -1;
+}
+
 int launcher_daemon_service_activate(launcher_daemon_service *service,
 				     uint64_t client_generation,
 				     launcher_result_type type,
 				     uint32_t index, uint64_t candidate_id,
 				     const char *payload,
+				     launcher_activation_action action,
 				     launcher_result_type *out_type,
 				     char **out_payload, uint32_t *out_error,
 				     char **out_message)
@@ -2072,6 +2728,10 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 	*out_message = NULL;
 	*out_error = LAUNCHER_IPC_ERR_NONE;
 
+	if (action >= LAUNCHER_ACTIVATION_COUNT) {
+		return activate_error(out_message, LAUNCHER_IPC_ERR_PROTOCOL,
+				      "unknown activation action", out_error);
+	}
 	if (!service->cache_valid ||
 	    client_generation != service->cache_generation) {
 		return activate_error(out_message, LAUNCHER_IPC_ERR_STALE,
@@ -2102,36 +2762,64 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 	}
 	*out_type = entry->type;
 
+	/* Alternate (Alt+Space) activation, dispatched by type
+	 * before the normal switch: applications launch and have
+	 * their window moved to the workspace below (see
+	 * activate_application_secondary); files/directories
+	 * open their containing folder; synthesized results have
+	 * no alternate meaning. Plain (NORMAL) activation is the
+	 * switch below, unchanged. */
+	if (action == LAUNCHER_ACTIVATION_SECONDARY) {
+		switch (entry->type) {
+		case LAUNCHER_RESULT_APPLICATION:
+			return activate_application_secondary(
+				service, entry, out_payload, out_error,
+				out_message);
+		case LAUNCHER_RESULT_FILE:
+		case LAUNCHER_RESULT_DIRECTORY: {
+			char *parent = parent_path_of(entry->text);
+
+			if (parent == NULL || parent[0] == '\0' ||
+			    !open_with_default_app(parent)) {
+				free(parent);
+				return activate_error(
+					out_message, LAUNCHER_IPC_ERR_LAUNCH,
+					"failed to open containing folder",
+					out_error);
+			}
+			*out_payload = parent;
+			return 1;
+		}
+		default:
+			return activate_error(
+				out_message, LAUNCHER_IPC_ERR_PROTOCOL,
+				"alternate activation not supported for "
+				"this result type",
+				out_error);
+		}
+	}
+
 	switch (entry->type) {
 	case LAUNCHER_RESULT_APPLICATION: {
-		size_t app_i;
+		const launcher_application *record =
+			find_application_by_candidate_id(service,
+							 entry->candidate_id);
 
-		for (app_i = 0;
-		     app_i < launcher_applications_count(service->apps);
-		     app_i++) {
-			const launcher_application *record =
-				launcher_applications_get(service->apps, app_i);
-
-			if (record != NULL && record->desktop_id != NULL &&
-			    hash_desktop_id(record->desktop_id) ==
-				    entry->candidate_id) {
-				if (!record->available ||
-				    !launcher_application_launch(record, NULL,
-								 NULL)) {
-					return activate_error(
-						out_message,
-						LAUNCHER_IPC_ERR_LAUNCH,
-						"failed to launch application",
-						out_error);
-				}
-				*out_payload =
-					launcher_strdup(record->desktop_id);
-				return *out_payload != NULL ? 1 : -1;
-			}
+		if (record == NULL) {
+			return activate_error(out_message,
+					      LAUNCHER_IPC_ERR_NOT_FOUND,
+					      "application not found",
+					      out_error);
 		}
-		return activate_error(out_message,
-				      LAUNCHER_IPC_ERR_NOT_FOUND,
-				      "application not found", out_error);
+		if (!record->available ||
+		    !launcher_application_launch(record, NULL, NULL)) {
+			return activate_error(out_message,
+					      LAUNCHER_IPC_ERR_LAUNCH,
+					      "failed to launch application",
+					      out_error);
+		}
+		*out_payload = launcher_strdup(record->desktop_id);
+		return *out_payload != NULL ? 1 : -1;
 	}
 	case LAUNCHER_RESULT_FILE:
 	case LAUNCHER_RESULT_DIRECTORY:

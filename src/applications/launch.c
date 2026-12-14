@@ -168,7 +168,8 @@ static void free_expanded(launcher_array *items)
 static bool launch_with_argv(const launcher_application *application,
 			     const launcher_application_action *action,
 			     const char *target,
-			     const launcher_application_launch_options *options)
+			     const launcher_application_launch_options *options,
+			     pid_t *out_pid)
 {
 	launcher_array expanded;
 	char **argv = NULL;
@@ -242,7 +243,7 @@ static bool launch_with_argv(const launcher_application *application,
 	argv[expanded.len] = NULL;
 
 	{
-		pid_t pid;
+		pid_t pid = 0;
 		bool has_slash = strchr(argv[0], '/') != NULL;
 
 		/* Deliberately not waited for: the long-lived daemon owns
@@ -253,6 +254,9 @@ static bool launch_with_argv(const launcher_application *application,
 						 environ)
 				   : posix_spawnp(&pid, argv[0], NULL, NULL,
 						  argv, environ);
+		if (spawn_rc == 0 && out_pid != NULL) {
+			*out_pid = pid;
+		}
 	}
 	free(argv);
 	free_expanded(&expanded);
@@ -263,7 +267,14 @@ bool launcher_application_launch(const launcher_application *application,
 				 const char *target,
 				 const launcher_application_launch_options *options)
 {
-	return launch_with_argv(application, NULL, target, options);
+	return launch_with_argv(application, NULL, target, options, NULL);
+}
+
+bool launcher_application_launch_with_pid(
+	const launcher_application *application, const char *target,
+	const launcher_application_launch_options *options, pid_t *out_pid)
+{
+	return launch_with_argv(application, NULL, target, options, out_pid);
 }
 
 bool launcher_application_launch_action(
@@ -282,7 +293,7 @@ bool launcher_application_launch_action(
 
 		if (action->id != NULL && strcmp(action->id, action_id) == 0) {
 			return launch_with_argv(application, action, target,
-						options);
+						options, NULL);
 		}
 	}
 	return false;

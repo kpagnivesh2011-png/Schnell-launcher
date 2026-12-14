@@ -110,6 +110,14 @@ Enter activates the selected result: applications launch, files open with
 the value (dictionary results copy the definition the same way). If activation fails (e.g. no browser available), the error goes to
 stderr and the UI stays open so you can pick another result.
 
+Alt+Space runs the alternate action for the selected result instead:
+applications open on the workspace below the current one (the daemon launches
+the app, then moves its window below with `niri msg` once it appears and
+focuses that workspace), and files/directories open their containing folder
+in your default file manager.
+Calculator, web and dictionary results have no alternate action and report
+an error, leaving the UI open.
+
 ### Keybindings
 
 | Key | Action |
@@ -118,6 +126,7 @@ stderr and the UI stays open so you can pick another result.
 | Backspace / Delete | Edit the query |
 | Up / Down | Move the selection (wraps around) |
 | Enter | Activate the selected result |
+| Alt+Space | Alternate activation (app: workspace below; file/dir: containing folder) |
 | Escape | Close |
 | Ctrl+A | Select all (the next printable key replaces the query) |
 | Ctrl+C / Ctrl+V | Copy the query or selection / paste from the Wayland selection |

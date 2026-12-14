@@ -228,6 +228,28 @@ static bool wait_file_contains(const char *path, const char *needle,
 	return file_contains(path, needle);
 }
 
+/* True when `first` occurs in the file before `second`. */
+static bool file_before(const char *path, const char *first,
+			const char *second)
+{
+	char buffer[8192];
+	FILE *fp = fopen(path, "r");
+	size_t got;
+	char *first_hit;
+	char *second_hit;
+
+	if (fp == NULL) {
+		return false;
+	}
+	got = fread(buffer, 1, sizeof(buffer) - 1, fp);
+	fclose(fp);
+	buffer[got] = '\0';
+	first_hit = strstr(buffer, first);
+	second_hit = strstr(buffer, second);
+	return first_hit != NULL && second_hit != NULL &&
+	       first_hit < second_hit;
+}
+
 static void remove_tree(const char *path)
 {
 	DIR *dir = opendir(path);
@@ -423,18 +445,59 @@ static int query_until(phase *ph, const char *text,
 	return -1;
 }
 
-/* Send ACTIVATE and wait for ACK (1) or ERROR (0). */
-static int activate_wait(phase *ph, uint64_t generation,
-			 const launcher_ipc_result *result, uint32_t index,
-			 char **out_payload, uint32_t *out_error_code,
-			 int timeout_ms)
+/* Pump RESULTS for `gen` until a result of `type` with `needle`
+ * in its title is present (want_present) or absent, bounded by
+ * timeout_ms. The first frame for a generation can predate a
+ * catalogue delta (the daemon re-runs the current query after
+ * applying one and emits again), so visibility checks must wait
+ * for the condition, not for the first frame. */
+static bool pump_until_present(phase *ph, uint64_t gen,
+			       launcher_result_type type,
+			       const char *needle, bool want_present,
+			       int timeout_ms)
 {
 	int64_t deadline = now_ms() + timeout_ms;
 
+	while (now_ms() < deadline) {
+		launcher_ipc_result *results = NULL;
+		size_t count = 0;
+		bool present;
+
+		if (!pump_until_results(ph->client, gen, &results, &count,
+					1000)) {
+			continue;
+		}
+		present = find_result(results, count, type, needle) >= 0;
+		launcher_ipc_results_free(results, count);
+		if (present == want_present) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Send ACTIVATE (optionally with an action byte) and wait for
+ * ACK (1) or ERROR (0). */
+static int activate_wait_impl(phase *ph, uint64_t generation,
+			      const launcher_ipc_result *result,
+			      uint32_t index,
+			      launcher_activation_action action,
+			      bool with_action, char **out_payload,
+			      uint32_t *out_error_code, int timeout_ms)
+{
+	int64_t deadline = now_ms() + timeout_ms;
+	bool sent;
+
 	*out_payload = NULL;
 	*out_error_code = 0;
-	if (!launcher_ipc_client_send_activate(ph->client, generation, result,
-					       index, NULL)) {
+	sent = with_action
+		   ? launcher_ipc_client_send_activate_with_action(
+			     ph->client, generation, result, index, NULL,
+			     action)
+		   : launcher_ipc_client_send_activate(ph->client,
+						       generation, result,
+						       index, NULL);
+	if (!sent) {
 		return -1;
 	}
 	while (now_ms() < deadline) {
@@ -476,6 +539,29 @@ static int activate_wait(phase *ph, uint64_t generation,
 		(void)rc;
 	}
 	return -1;
+}
+
+/* Send a normal ACTIVATE (no action byte: the legacy wire shape)
+ * and wait for ACK (1) or ERROR (0). */
+static int activate_wait(phase *ph, uint64_t generation,
+			 const launcher_ipc_result *result, uint32_t index,
+			 char **out_payload, uint32_t *out_error_code,
+			 int timeout_ms)
+{
+	return activate_wait_impl(ph, generation, result, index,
+				  LAUNCHER_ACTIVATION_NORMAL, false,
+				  out_payload, out_error_code, timeout_ms);
+}
+
+/* Send a SECONDARY (Alt+Space) ACTIVATE and wait for the reply. */
+static int activate_wait_secondary(phase *ph, uint64_t generation,
+				   const launcher_ipc_result *result,
+				   uint32_t index, char **out_payload,
+				   uint32_t *out_error_code, int timeout_ms)
+{
+	return activate_wait_impl(ph, generation, result, index,
+				  LAUNCHER_ACTIVATION_SECONDARY, true,
+				  out_payload, out_error_code, timeout_ms);
 }
 
 static bool phase_start(phase *ph, const char *tmp_root, int phase_no,
@@ -1207,40 +1293,25 @@ int main(void)
 		count = 0;
 
 		CHECK(write_file(created, "brand new\n"));
-		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
-					 8000));
-		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
-				  "brandnew-xyz") >= 0);
-		launcher_ipc_results_free(results, count);
-		results = NULL;
-		count = 0;
+		CHECK(pump_until_present(&ph, inc_gen, LAUNCHER_RESULT_FILE,
+					 "brandnew-xyz", true, 8000));
 
 		CHECK(rename(created, renamed) == 0);
-		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
-					 8000));
 		/* The old query no longer matches the moved file... */
-		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
-				  "brandnew-xyz") < 0);
-		launcher_ipc_results_free(results, count);
-		results = NULL;
-		count = 0;
+		CHECK(pump_until_present(&ph, inc_gen, LAUNCHER_RESULT_FILE,
+					 "brandnew-xyz", false, 8000));
 		/* ...but the new name is searchable. */
-		CHECK(query_wait(&ph, "renamed-xyz", &results, &count,
-				 &inc_gen, 8000));
-		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
-				  "renamed-xyz") >= 0);
+		index = query_until(&ph, "renamed-xyz", LAUNCHER_RESULT_FILE,
+				    "renamed-xyz", &results, &count,
+				    &inc_gen, 8000);
+		CHECK(index >= 0);
 		launcher_ipc_results_free(results, count);
 		results = NULL;
 		count = 0;
 
 		CHECK(unlink(renamed) == 0);
-		CHECK(pump_until_results(ph.client, inc_gen, &results, &count,
-					 8000));
-		CHECK(find_result(results, count, LAUNCHER_RESULT_FILE,
-				  "renamed-xyz") < 0);
-		launcher_ipc_results_free(results, count);
-		results = NULL;
-		count = 0;
+		CHECK(pump_until_present(&ph, inc_gen, LAUNCHER_RESULT_FILE,
+					 "renamed-xyz", false, 8000));
 		free(created);
 		free(renamed);
 	}
@@ -1253,6 +1324,272 @@ int main(void)
 		CHECK(strcmp(results[index].title, "4") == 0);
 		arc = activate_wait(&ph, gen, &results[index], (uint32_t)index,
 				    &payload, &error_code, 5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL && strcmp(payload, "4") == 0);
+		free(payload);
+		payload = NULL;
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Alternate (Alt+Space) activation. Fake niri and the fake
+	 * app both append to one order log so sequencing is
+	 * observable. The daemon's app flow is spawn-then-move:
+	 * snapshot windows, spawn, poll windows until the new
+	 * window is stable, focus-window it, move it to the
+	 * workspace below, then explicitly focus the window's
+	 * workspace by index. The fake niri answers
+	 * `msg -j windows` with the fake app's pid (written by the
+	 * app script to a pidfile) once the app has run, [] before;
+	 * a state file flips the window's workspace_id 1 -> 8 and
+	 * the workspaces reply when the move action runs. */
+	{
+		char *order_log = path_join(ph.fx.bin_dir, "order.log");
+		char *niri_script = path_join(ph.fx.bin_dir, "niri");
+		char *app_script = path_join(ph.fx.bin_dir, "fakeapp.sh");
+		char *pidfile = path_join(ph.fx.bin_dir, "fakeapp.pid");
+		char *movedfile = path_join(ph.fx.bin_dir, "fakeapp.moved");
+		char content[3072];
+		struct timespec settle = {0, 250 * 1000 * 1000};
+
+		CHECK(order_log != NULL && niri_script != NULL &&
+		      app_script != NULL && pidfile != NULL &&
+		      movedfile != NULL);
+		(void)unlink(order_log);
+		(void)unlink(pidfile);
+		(void)unlink(movedfile);
+		snprintf(content, sizeof(content),
+			 "#!/bin/sh\n"
+			 "printf 'niri %%s\\n' \"$*\" >> \"%s\"\n"
+			 "case \"$*\" in\n"
+			 "*\"move-window-to-workspace-down\"*)\n"
+			 "  touch \"%s\" ;;\n"
+			 "*\"msg -j windows\"*)\n"
+			 "  wsid=1; [ -f \"%s\" ] && wsid=8\n"
+			 "  if [ -f \"%s\" ]; then\n"
+			 "    printf '[{\"id\":7,\"title\":"
+			 "\"FakeAppUnique\",\"app_id\":\"fakeapp\","
+			 "\"pid\":%%s,\"workspace_id\":%%s,"
+			 "\"is_focused\":true}]' \"$(cat \"%s\")\" \"$wsid\"\n"
+			 "  else\n"
+			 "    printf '[]'\n"
+			 "  fi ;;\n"
+			 "*\"msg -j workspaces\"*)\n"
+			 "  foc=1; [ -f \"%s\" ] && foc=2\n"
+			 "  printf '[{\"id\":1,\"idx\":1,\"name\":null,"
+			 "\"output\":\"Fake\",\"is_focused\":%%s},"
+			 "{\"id\":8,\"idx\":2,\"name\":null,"
+			 "\"output\":\"Fake\",\"is_focused\":%%s}]' "
+			 "\"$([ \"$foc\" = 1 ] && echo true || echo false)\" "
+			 "\"$([ \"$foc\" = 2 ] && echo true || echo false)\" ;;\n"
+			 "esac\n",
+			 order_log, movedfile, movedfile, pidfile, pidfile,
+			 movedfile);
+		CHECK(write_file(niri_script, content) &&
+		      chmod(niri_script, 0755) == 0);
+		snprintf(content, sizeof(content),
+			 "#!/bin/sh\nprintf '%%s' \"$$\" > \"%s\"\n"
+			 "printf 'app %%s\\n' \"$*\" >> \"%s\"\n"
+			 "printf '%%s\\n' \"$@\" > \"%s\"\n",
+			 pidfile, order_log, ph.fx.app_capture);
+		CHECK(write_file(app_script, content) &&
+		      chmod(app_script, 0755) == 0);
+
+		/* App: spawned, then its window is moved to the
+		 * workspace below and that workspace focused. */
+		index = query_until(&ph, "FakeApp",
+				    LAUNCHER_RESULT_APPLICATION,
+				    "FakeAppUnique", &results, &count, &gen,
+				    15000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait_secondary(
+				&ph, gen, &results[index],
+				(uint32_t)index, &payload, &error_code,
+				5000);
+			CHECK(arc == 1);
+			CHECK(payload != NULL &&
+			      strcmp(payload, "fakeapp.desktop") == 0);
+			free(payload);
+			payload = NULL;
+			/* The daemon ends by explicitly focusing
+			 * the window's workspace by index (2 in
+			 * the fake), never a blind focus-down:
+			 * move-window-to-workspace-down already
+			 * switches the focused workspace in niri,
+			 * so a trailing focus-down overshoots. */
+			CHECK(wait_file_contains(order_log,
+						 "focus-workspace 2", 3000));
+			/* The app script appends asynchronously
+			 * after spawn; wait for its line before
+			 * comparing order (and before the unlink
+			 * in the failure case below). */
+			CHECK(wait_file_contains(order_log, "app ",
+						 3000));
+			CHECK(file_before(order_log, "niri", "app"));
+			/* Placement happens only after the window
+			 * exists: app spawn, then focus-window,
+			 * then the move below. */
+			CHECK(wait_file_contains(
+				order_log, "move-window-to-workspace-down",
+				3000));
+			CHECK(file_before(order_log, "app ",
+					  "move-window-to-workspace-down"));
+			CHECK(file_before(order_log, "focus-window --id 7",
+					  "move-window-to-workspace-down"));
+			CHECK(file_before(order_log,
+					  "move-window-to-workspace-down",
+					  "focus-workspace 2"));
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+
+		/* App with a failing niri: ERR_LAUNCH, and the app
+		 * is never spawned (the window snapshot is taken
+		 * before spawning). */
+		(void)unlink(order_log);
+		(void)unlink(pidfile);
+		(void)unlink(movedfile);
+		snprintf(content, sizeof(content),
+			 "#!/bin/sh\nprintf 'niri %%s\\n' \"$*\" >> "
+			 "\"%s\"\necho 'Error: fake niri failure' >&2\n"
+			 "exit 1\n",
+			 order_log);
+		CHECK(write_file(niri_script, content) &&
+		      chmod(niri_script, 0755) == 0);
+		index = query_until(&ph, "FakeApp",
+				    LAUNCHER_RESULT_APPLICATION,
+				    "FakeAppUnique", &results, &count, &gen,
+				    15000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait_secondary(
+				&ph, gen, &results[index],
+				(uint32_t)index, &payload, &error_code,
+				5000);
+			CHECK(arc == 0);
+			CHECK(error_code == LAUNCHER_IPC_ERR_LAUNCH);
+			free(payload);
+			payload = NULL;
+			nanosleep(&settle, NULL);
+			CHECK(!file_contains(order_log, "app "));
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+		free(order_log);
+		free(niri_script);
+		free(app_script);
+		free(pidfile);
+		free(movedfile);
+		/* Leave the shared fakeapp fixture as phase_start
+		 * made it for any later use in this phase. */
+		{
+			char script_path[512];
+
+			snprintf(script_path, sizeof(script_path),
+				 "%s/fakeapp.sh", ph.fx.bin_dir);
+			CHECK(make_script(script_path, ph.fx.app_capture));
+		}
+	}
+
+	/* Alternate activation on a file opens its containing
+	 * folder (fake xdg-open receives the parent, and the ACK
+	 * payload is the parent). */
+	index = query_until(&ph, "notes-hello", LAUNCHER_RESULT_FILE,
+			    "notes-hello.txt", &results, &count, &gen,
+			    15000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		char *expected_parent =
+			launcher_strdup(results[index].text);
+		char *slash = expected_parent != NULL
+				      ? strrchr(expected_parent, '/')
+				      : NULL;
+
+		CHECK(expected_parent != NULL && slash != NULL);
+		if (slash != NULL) {
+			*slash = '\0';
+		}
+		arc = activate_wait_secondary(&ph, gen, &results[index],
+					      (uint32_t)index, &payload,
+					      &error_code, 5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL && expected_parent != NULL &&
+		      strcmp(payload, expected_parent) == 0);
+		free(payload);
+		payload = NULL;
+		/* Wait for "parent\n" specifically: the previous
+		 * capture (the full file path from the normal-
+		 * activation check) already contains the parent
+		 * as a substring, so a bare parent needle would
+		 * pass on stale content before the fake xdg-open
+		 * overwrites it. */
+		{
+			char parent_line[2048];
+
+			snprintf(parent_line, sizeof(parent_line), "%s\n",
+				 expected_parent != NULL ? expected_parent
+							 : "");
+			CHECK(wait_file_contains(ph.fx.xdg_capture,
+						 parent_line, 3000));
+		}
+		CHECK(!file_contains(ph.fx.xdg_capture, "notes-hello.txt"));
+		free(expected_parent);
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Alternate activation on a directory opens the folder
+	 * containing it. */
+	index = query_until(&ph, "sub", LAUNCHER_RESULT_DIRECTORY, "sub",
+			    &results, &count, &gen, 15000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		CHECK(strstr(results[index].text, "tree/sub") != NULL);
+		arc = activate_wait_secondary(&ph, gen, &results[index],
+					      (uint32_t)index, &payload,
+					      &error_code, 5000);
+		CHECK(arc == 1);
+		CHECK(payload != NULL &&
+		      strcmp(payload, ph.fx.tree) == 0);
+		free(payload);
+		payload = NULL;
+		/* "tree\n" (not bare "tree"): the previous capture
+		 * holds "tree/sub", which contains "tree" already. */
+		{
+			char tree_line[2048];
+
+			snprintf(tree_line, sizeof(tree_line), "%s\n",
+				 ph.fx.tree);
+			CHECK(wait_file_contains(ph.fx.xdg_capture, tree_line,
+						 3000));
+		}
+	}
+	launcher_ipc_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Alternate activation on a calculator result is rejected
+	 * (protocol error) and the same result still activates
+	 * normally afterwards on the same session. */
+	index = query_until(&ph, "2+2", LAUNCHER_RESULT_CALCULATOR, "4",
+			    &results, &count, &gen, 5000);
+	CHECK(index >= 0);
+	if (index >= 0) {
+		arc = activate_wait_secondary(&ph, gen, &results[index],
+					      (uint32_t)index, &payload,
+					      &error_code, 5000);
+		CHECK(arc == 0);
+		CHECK(error_code == LAUNCHER_IPC_ERR_PROTOCOL);
+		free(payload);
+		payload = NULL;
+		arc = activate_wait(&ph, gen, &results[index],
+				    (uint32_t)index, &payload, &error_code,
+				    5000);
 		CHECK(arc == 1);
 		CHECK(payload != NULL && strcmp(payload, "4") == 0);
 		free(payload);
@@ -1526,6 +1863,49 @@ int main(void)
 			CHECK(error_code == LAUNCHER_IPC_ERR_NOT_FOUND);
 			free(payload);
 			payload = NULL;
+		}
+		launcher_ipc_results_free(results, count);
+		results = NULL;
+		count = 0;
+	}
+	phase_stop(&ph);
+	fixture_free(&ph);
+
+	/* ---- Phase 5: no niri on PATH -> secondary app activation
+	 * errors (ERR_LAUNCH); normal launch still works. The fake
+	 * app's Exec is an absolute path, so it spawns fine with an
+	 * otherwise empty PATH while spawnp("niri") cannot. ---- */
+	{
+		char *empty_bin5 = path_join(tmp_root, "emptybin5");
+
+		CHECK(empty_bin5 != NULL && make_dirs(empty_bin5));
+		CHECK(phase_start(&ph, tmp_root, 5, NULL, false, empty_bin5));
+		free(empty_bin5);
+	}
+	if (ph.service != NULL && ph.client != NULL) {
+		index = query_until(&ph, "FakeApp",
+				    LAUNCHER_RESULT_APPLICATION,
+				    "FakeAppUnique", &results, &count, &gen,
+				    8000);
+		CHECK(index >= 0);
+		if (index >= 0) {
+			arc = activate_wait_secondary(
+				&ph, gen, &results[index],
+				(uint32_t)index, &payload, &error_code,
+				5000);
+			CHECK(arc == 0);
+			CHECK(error_code == LAUNCHER_IPC_ERR_LAUNCH);
+			free(payload);
+			payload = NULL;
+
+			arc = activate_wait(&ph, gen, &results[index],
+					    (uint32_t)index, &payload,
+					    &error_code, 5000);
+			CHECK(arc == 1);
+			free(payload);
+			payload = NULL;
+			CHECK(wait_file_contains(ph.fx.app_capture,
+						 "--launched", 3000));
 		}
 		launcher_ipc_results_free(results, count);
 		results = NULL;

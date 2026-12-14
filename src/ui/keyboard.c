@@ -2,8 +2,10 @@
  * Keyboard handling (xkbcommon) and clipboard integration for
  * the Wayland UI: printable characters edit the query and submit
  * immediately (via input.c), Backspace/Delete likewise, arrows
- * move the selection, Enter activates, Escape closes, Ctrl+A
- * selects all and Ctrl+V pastes the current Wayland selection.
+ * move the selection, Enter activates, Alt+Space activates the
+ * alternate action (daemon dispatches by result type), Escape
+ * closes, Ctrl+A selects all and Ctrl+V pastes the current
+ * Wayland selection.
  * Calculator activation offers the formatted value as the
  * selection (text/plain) before the client exits.
  *
@@ -446,6 +448,16 @@ static void handle_pressed_key(launcher_ui *ui, uint32_t keycode)
 	case XKB_KEY_End:
 		ui_input_end(ui);
 		return;
+	case XKB_KEY_space:
+		if (mod_active(ui, XKB_MOD_NAME_ALT)) {
+			/* Alt+Space: alternate activation of the
+			 * selected result (daemon dispatches by
+			 * type). Plain space falls through to text
+			 * insertion below. */
+			ui_input_activate_selected_alternate(ui);
+			return;
+		}
+		break;
 	case XKB_KEY_a:
 	case XKB_KEY_A:
 		if (control) {
@@ -523,8 +535,19 @@ void ui_keyboard_handle_key(launcher_ui *ui, uint32_t keycode, bool pressed)
 		is_down = pressed;
 	}
 	if (pressed) {
+		bool alt_space = false;
+
+		if (ui->xkb_state != NULL) {
+			alt_space =
+				xkb_state_key_get_one_sym(ui->xkb_state,
+							  keycode) ==
+					XKB_KEY_space &&
+				mod_active(ui, XKB_MOD_NAME_ALT);
+		}
 		handle_pressed_key(ui, keycode);
-		if (ui->repeat_rate > 0 &&
+		/* Alt+Space activates once; never arm repeat for it
+		 * (holding it must not re-activate). */
+		if (!alt_space && ui->repeat_rate > 0 &&
 		    (int64_t)keycode < INT32_MAX) {
 			ui->repeat_keycode = (int)keycode;
 			/* First repeat after the configured delay. */
@@ -567,6 +590,15 @@ void ui_keyboard_repeat_tick(launcher_ui *ui)
 		case XKB_KEY_KP_Enter:
 			ui->repeat_keycode = -1;
 			return;
+		case XKB_KEY_space:
+			if (mod_active(ui, XKB_MOD_NAME_ALT)) {
+				/* Held Alt+Space must not repeat
+				 * the alternate activation. */
+				ui->repeat_keycode = -1;
+				return;
+			}
+			handle_pressed_key(ui, (uint32_t)ui->repeat_keycode);
+			break;
 		default:
 			handle_pressed_key(ui, (uint32_t)ui->repeat_keycode);
 			break;

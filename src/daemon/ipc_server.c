@@ -202,6 +202,8 @@ static bool handle_frame(launcher_daemon_service *service, int fd,
 		const unsigned char *bytes = NULL;
 		size_t len = 0;
 		char *payload = NULL;
+		launcher_activation_action action =
+			LAUNCHER_ACTIVATION_NORMAL;
 		launcher_result_type result_type;
 		launcher_result_type out_type = LAUNCHER_RESULT_APPLICATION;
 		char *out_payload = NULL;
@@ -243,10 +245,29 @@ static bool handle_frame(launcher_daemon_service *service, int fd,
 		}
 		memcpy(payload, bytes, len);
 		payload[len] = '\0';
+		/* Optional v1 extension: one activation-action byte
+		 * after the payload. Absent means NORMAL (older
+		 * clients); out-of-range is malformed, like the
+		 * rest of the frame validation above. */
+		if (!launcher_ipc_reader_at_end(&reader)) {
+			uint8_t raw_action = 0;
+
+			if (!launcher_ipc_reader_get_u8(&reader,
+							&raw_action) ||
+			    raw_action >=
+				    (uint8_t)LAUNCHER_ACTIVATION_COUNT) {
+				free(payload);
+				send_error(fd, generation,
+					   LAUNCHER_IPC_ERR_PROTOCOL,
+					   "malformed ACTIVATE");
+				return false;
+			}
+			action = (launcher_activation_action)raw_action;
+		}
 		result_type = (launcher_result_type)raw_type;
 		rc = launcher_daemon_service_activate(
 			service, generation, result_type, index, candidate_id,
-			payload, &out_type, &out_payload, &out_error,
+			payload, action, &out_type, &out_payload, &out_error,
 			&out_message);
 		free(payload);
 		if (rc < 0) {

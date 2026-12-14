@@ -697,10 +697,12 @@ bool launcher_ipc_client_send_query(launcher_ipc_client *client,
 	return ok;
 }
 
-bool launcher_ipc_client_send_activate(launcher_ipc_client *client,
-				       uint64_t generation,
-				       const launcher_ipc_result *result,
-				       uint32_t index, const char *payload)
+static bool send_activate_internal(launcher_ipc_client *client,
+				   uint64_t generation,
+				   const launcher_ipc_result *result,
+				   uint32_t index, const char *payload,
+				   launcher_activation_action action,
+				   bool with_action)
 {
 	launcher_ipc_writer body;
 	bool ok;
@@ -719,10 +721,37 @@ bool launcher_ipc_client_send_activate(launcher_ipc_client *client,
 	     launcher_ipc_writer_put_u32be(&body, index) &&
 	     launcher_ipc_writer_put_u64be(&body, result->candidate_id) &&
 	     launcher_ipc_writer_put_string(&body, text, strlen(text)) &&
+	     /* v1 extension: action byte after the payload (only
+	      * the with-action entry point sends it; a daemon
+	      * without the extension ignores trailing bytes). */
+	     (!with_action ||
+	      launcher_ipc_writer_put_u8(&body, (uint8_t)action)) &&
 	     queue_frame(client, (uint8_t)LAUNCHER_IPC_ACTIVATE, generation,
 			 body.data, body.len);
 	launcher_ipc_writer_reset(&body);
 	return ok;
+}
+
+bool launcher_ipc_client_send_activate(launcher_ipc_client *client,
+				       uint64_t generation,
+				       const launcher_ipc_result *result,
+				       uint32_t index, const char *payload)
+{
+	return send_activate_internal(client, generation, result, index,
+				      payload, LAUNCHER_ACTIVATION_NORMAL,
+				      false);
+}
+
+bool launcher_ipc_client_send_activate_with_action(
+	launcher_ipc_client *client, uint64_t generation,
+	const launcher_ipc_result *result, uint32_t index,
+	const char *payload, launcher_activation_action action)
+{
+	if (action >= LAUNCHER_ACTIVATION_COUNT) {
+		return false;
+	}
+	return send_activate_internal(client, generation, result, index,
+				      payload, action, true);
 }
 
 bool launcher_ipc_client_send_ping(launcher_ipc_client *client)

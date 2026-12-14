@@ -347,7 +347,7 @@ shell string, and nothing is opened while typing.
 | HELLO / HELLO_ACK | client ↔ daemon | Version handshake |
 | QUERY | client → daemon | Current query text and generation |
 | RESULTS | daemon → client | Type, candidate id, display-ready title/subtitle, action text |
-| ACTIVATE → ACK / ERROR | client → daemon → client | Activate a result |
+| ACTIVATE → ACK / ERROR | client → daemon → client | Activate a result (incl. Alt+Space alternate activation via the v1 action extension byte) |
 | PING → STATUS | client → daemon → client | Liveness and status |
 
 Covered by `tests/test_ipc.c`: a fake `xdg-open` capture script on `PATH`,
@@ -390,7 +390,19 @@ output; height grows with results up to 8 visible rows, then scrolls):
   obsolete generations are dropped in both daemon and UI.
 - Backspace/Delete edit immediately. Up/Down move the selection (wrapping,
   following the scroll window; the first result is auto-selected). Enter
-  activates and Escape closes.
+  activates and Escape closes. Alt+Space sends the alternate activation
+  (`LAUNCHER_ACTIVATION_SECONDARY`): the daemon dispatches it by type —
+  applications launch, then the daemon polls `niri msg -j windows` for the
+  new window (spawned pid, then app_id; a candidate must be stable 1.5 s —
+  some apps recreate their startup window) and moves it to the workspace
+  below (`focus-window --id`, `move-window-to-workspace-down`, then an
+  explicit `focus-workspace` by index; pipe-EOF completion. Focusing below
+  *before* launching was tried first and proved racy for slow-mapping apps,
+  whose windows appear after the UI closes and focus has fallen back; a
+  blind trailing `focus-workspace-down` overshoots because the move itself
+  already switches the focused workspace),
+  files/directories open their containing folder via `xdg-open`, and
+  calculator/web/dictionary results are rejected with an error.
 - Ctrl+A selects all (the next printable replaces it). Ctrl+V pastes the Wayland
   selection (`wl_data_device` offers, `text/plain` preferred). Ctrl+C copies the
   selection or query.
