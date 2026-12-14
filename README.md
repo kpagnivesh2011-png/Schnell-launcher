@@ -52,9 +52,9 @@ single live list, with the matched characters highlighted.
 ## Install
 
 ```sh
-git clone <repo-url> schnell && cd schnell
+git clone https://github.com/kpagnivesh2011-png/Schnell-launcher.git schnell
+cd schnell
 make
-./build/release/schnell        # opens the search surface
 ```
 
 `make` builds `schnelld` (daemon), `schnell-cli` (terminal harness) and, when
