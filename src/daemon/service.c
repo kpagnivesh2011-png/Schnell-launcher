@@ -2503,19 +2503,19 @@ static bool match_new_window(const niri_window_info *windows, size_t count,
  * the mapped window is deterministic regardless of map timing.
  * The window is matched by spawned pid first, then by app_id
  * (desktop id without the ".desktop" suffix) among windows not
- * present before the spawn. The match must be stable (same
- * window id continuously for 1.5 s) before moving: some apps
- * (SDL especially) destroy and recreate their startup window,
- * and moving the first incarnation leaves focus to drift when
- * it dies. move-window-to-workspace-down creates the workspace
+ * present before the spawn. The window is moved at first
+ * sight; afterwards the view is verified/corrected for a few
+ * polls (explicit focus-workspace by the window's workspace
+ * index whenever they differ), which absorbs startup window
+ * recreation in apps like PPSSPP without delaying the common
+ * case. move-window-to-workspace-down creates the workspace
  * below when the spawn workspace is the last one. The view is
- * then put on the window's workspace by explicit index —
- * never a blind focus-workspace-down, because the move already
- * switches the focused workspace in niri and a further step
- * down overshoots by one (verified live). Overall polling is
- * bounded at 8 s; a windowless or slower app errors here (the
- * UI stays open; the app may still appear on the spawn
- * workspace afterwards). */
+ * never put right with a blind focus-workspace-down, because
+ * the move already switches the focused workspace in niri and
+ * a further step down overshoots by one (verified live).
+ * Appearance polling is bounded at 8 s; a windowless or slower
+ * app errors here (the UI stays open; the app may still appear
+ * on the spawn workspace afterwards). */
 static int activate_application_secondary(launcher_daemon_service *service,
 					  cached_result *entry,
 					  char **out_payload,
@@ -2533,8 +2533,6 @@ static int activate_application_secondary(launcher_daemon_service *service,
 	pid_t app_pid = 0;
 	uint64_t window_id = 0;
 	launcher_time_point started;
-	launcher_time_point candidate_since;
-	bool stable = false;
 
 	if (record == NULL) {
 		return activate_error(out_message, LAUNCHER_IPC_ERR_NOT_FOUND,
@@ -2571,30 +2569,17 @@ static int activate_application_secondary(launcher_daemon_service *service,
 				      out_error);
 	}
 	started = launcher_time_now();
-	candidate_since = started;
-	while (!stable) {
+	while (window_id == 0) {
 		niri_window_info match;
-		launcher_time_point now_point = launcher_time_now();
-		bool have = niri_list_windows(now, 128, &now_count) &&
-			    match_new_window(now, now_count, before,
-					     before_count, app_pid,
-					     expected_app_id, &match);
 
-		if (have) {
-			if (match.id != window_id) {
-				window_id = match.id;
-				candidate_since = now_point;
-			} else if (launcher_time_elapsed_ns(candidate_since,
-							    now_point) /
-					   INT64_C(1000000) >=
-				   1500) {
-				stable = true;
-				break;
-			}
-		} else {
-			window_id = 0;
+		if (niri_list_windows(now, 128, &now_count) &&
+		    match_new_window(now, now_count, before, before_count,
+				     app_pid, expected_app_id, &match)) {
+			window_id = match.id;
+			break;
 		}
-		if (launcher_time_elapsed_ns(started, now_point) /
+		if (launcher_time_elapsed_ns(started,
+					     launcher_time_now()) /
 			    INT64_C(1000000) >
 		    8000) {
 			break;
@@ -2632,51 +2617,76 @@ static int activate_application_secondary(launcher_daemon_service *service,
 					      out_error);
 		}
 	}
-	/* Put the view on the window's workspace by explicit
-	 * index. The move above already switches the focused
-	 * workspace in niri, so a blind focus-workspace-down
-	 * would overshoot by one (verified live: window on W2,
-	 * view on W3); focusing the window's own workspace index
-	 * is correct under either move semantics. Poll briefly:
-	 * the window may be mid-recreation right after the move. */
+	/* Verify/correct the view for a few polls: the window's
+	 * workspace must be the focused one, three polls in a
+	 * row. Whenever they differ, focus the window's own
+	 * workspace by explicit index (never a blind
+	 * focus-workspace-down: the move already switches the
+	 * focused workspace in niri, so a further step down
+	 * overshoots by one — verified live: window on W2, view
+	 * on W3). Absence of the window (mid-recreation in apps
+	 * like PPSSPP) just keeps polling. The common case exits
+	 * after ~3 polls (~0.3 s) with no correction needed. */
 	{
 		launcher_time_point place_started = launcher_time_now();
 		bool placed = false;
+		int ok_streak = 0;
 
 		while (!placed) {
 			niri_window_info current;
 			niri_workspace_info workspaces[64];
 			size_t workspace_count = 0;
 			size_t i;
+			bool have_current =
+				niri_list_windows(now, 128, &now_count) &&
+				match_new_window(now, now_count, before,
+						 before_count, app_pid,
+						 expected_app_id, &current);
 
-			if (niri_list_windows(now, 128, &now_count) &&
-			    match_new_window(now, now_count, before,
-					     before_count, app_pid,
-					     expected_app_id, &current) &&
+			if (have_current &&
 			    niri_list_workspaces(workspaces, 64,
 						 &workspace_count)) {
+				uint64_t focused_id = 0;
+				uint64_t target_idx = 0;
+				bool have_target = false;
+
 				for (i = 0; i < workspace_count; i++) {
+					if (workspaces[i].is_focused) {
+						focused_id = workspaces[i].id;
+					}
 					if (workspaces[i].id ==
 					    current.workspace_id) {
-						char idx_arg[32];
-						char *const focus_ws_argv[] = {
-							(char *)"niri",
-							(char *)"msg",
-							(char *)"action",
-							(char *)"focus-workspace",
-							idx_arg, NULL};
-
-						snprintf(idx_arg,
-							 sizeof(idx_arg),
-							 "%llu",
-							 (unsigned long long)
-								 workspaces[i]
-									 .idx);
-						placed = niri_action_ok(
-							focus_ws_argv);
-						break;
+						target_idx = workspaces[i].idx;
+						have_target = true;
 					}
 				}
+				if (have_target &&
+				    focused_id == current.workspace_id) {
+					ok_streak++;
+					if (ok_streak >= 3) {
+						placed = true;
+					}
+				} else if (have_target) {
+					char idx_arg[32];
+					char *const focus_ws_argv[] = {
+						(char *)"niri",
+						(char *)"msg",
+						(char *)"action",
+						(char *)"focus-workspace",
+						idx_arg, NULL};
+
+					ok_streak = 0;
+					snprintf(idx_arg, sizeof(idx_arg),
+						 "%llu",
+						 (unsigned long long)target_idx);
+					if (!niri_action_ok(focus_ws_argv)) {
+						break;
+					}
+				} else {
+					ok_streak = 0;
+				}
+			} else {
+				ok_streak = 0;
 			}
 			if (placed) {
 				break;
@@ -2684,7 +2694,7 @@ static int activate_application_secondary(launcher_daemon_service *service,
 			if (launcher_time_elapsed_ns(place_started,
 						     launcher_time_now()) /
 				    INT64_C(1000000) >
-			    2000) {
+			    4000) {
 				break;
 			}
 			{

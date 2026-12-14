@@ -1336,34 +1336,40 @@ int main(void)
 	/* Alternate (Alt+Space) activation. Fake niri and the fake
 	 * app both append to one order log so sequencing is
 	 * observable. The daemon's app flow is spawn-then-move:
-	 * snapshot windows, spawn, poll windows until the new
-	 * window is stable, focus-window it, move it to the
-	 * workspace below, then explicitly focus the window's
-	 * workspace by index. The fake niri answers
-	 * `msg -j windows` with the fake app's pid (written by the
-	 * app script to a pidfile) once the app has run, [] before;
-	 * a state file flips the window's workspace_id 1 -> 8 and
-	 * the workspaces reply when the move action runs. */
+	 * snapshot windows, spawn, poll windows for the new
+	 * window, focus-window it, move it to the workspace
+	 * below, then explicitly focus the window's workspace by
+	 * index (verified/corrected for a few polls). The fake
+	 * niri answers `msg -j windows` with the fake app's pid
+	 * (written by the app script to a pidfile) once the app
+	 * has run, [] before; state files flip the window's
+	 * workspace_id 1 -> 8 on the move (focus stays on
+	 * workspace 1 — move does not switch it in this fake)
+	 * and focus 1 -> 2 on the explicit focus-workspace. */
 	{
 		char *order_log = path_join(ph.fx.bin_dir, "order.log");
 		char *niri_script = path_join(ph.fx.bin_dir, "niri");
 		char *app_script = path_join(ph.fx.bin_dir, "fakeapp.sh");
 		char *pidfile = path_join(ph.fx.bin_dir, "fakeapp.pid");
 		char *movedfile = path_join(ph.fx.bin_dir, "fakeapp.moved");
+		char *focfile = path_join(ph.fx.bin_dir, "fakeapp.foc2");
 		char content[3072];
 		struct timespec settle = {0, 250 * 1000 * 1000};
 
 		CHECK(order_log != NULL && niri_script != NULL &&
 		      app_script != NULL && pidfile != NULL &&
-		      movedfile != NULL);
+		      movedfile != NULL && focfile != NULL);
 		(void)unlink(order_log);
 		(void)unlink(pidfile);
 		(void)unlink(movedfile);
+		(void)unlink(focfile);
 		snprintf(content, sizeof(content),
 			 "#!/bin/sh\n"
 			 "printf 'niri %%s\\n' \"$*\" >> \"%s\"\n"
 			 "case \"$*\" in\n"
 			 "*\"move-window-to-workspace-down\"*)\n"
+			 "  touch \"%s\" ;;\n"
+			 "*\"focus-workspace 2\"*)\n"
 			 "  touch \"%s\" ;;\n"
 			 "*\"msg -j windows\"*)\n"
 			 "  wsid=1; [ -f \"%s\" ] && wsid=8\n"
@@ -1384,8 +1390,8 @@ int main(void)
 			 "\"$([ \"$foc\" = 1 ] && echo true || echo false)\" "
 			 "\"$([ \"$foc\" = 2 ] && echo true || echo false)\" ;;\n"
 			 "esac\n",
-			 order_log, movedfile, movedfile, pidfile, pidfile,
-			 movedfile);
+			 order_log, movedfile, focfile, movedfile, pidfile,
+			 pidfile, focfile);
 		CHECK(write_file(niri_script, content) &&
 		      chmod(niri_script, 0755) == 0);
 		snprintf(content, sizeof(content),
@@ -1404,11 +1410,20 @@ int main(void)
 				    15000);
 		CHECK(index >= 0);
 		if (index >= 0) {
+			int64_t secondary_started = now_ms();
+
 			arc = activate_wait_secondary(
 				&ph, gen, &results[index],
 				(uint32_t)index, &payload, &error_code,
 				5000);
 			CHECK(arc == 1);
+			/* No stability wait on the fast path: the
+			 * fake app maps instantly, so placement
+			 * (spawn, move, verify) should finish well
+			 * under the old 1.5 s stability window.
+			 * Generous bound; only guards against the
+			 * wait creeping back. */
+			CHECK(now_ms() - secondary_started < 1500);
 			CHECK(payload != NULL &&
 			      strcmp(payload, "fakeapp.desktop") == 0);
 			free(payload);
@@ -1452,6 +1467,7 @@ int main(void)
 		(void)unlink(order_log);
 		(void)unlink(pidfile);
 		(void)unlink(movedfile);
+		(void)unlink(focfile);
 		snprintf(content, sizeof(content),
 			 "#!/bin/sh\nprintf 'niri %%s\\n' \"$*\" >> "
 			 "\"%s\"\necho 'Error: fake niri failure' >&2\n"
@@ -1484,6 +1500,7 @@ int main(void)
 		free(app_script);
 		free(pidfile);
 		free(movedfile);
+		free(focfile);
 		/* Leave the shared fakeapp fixture as phase_start
 		 * made it for any later use in this phase. */
 		{

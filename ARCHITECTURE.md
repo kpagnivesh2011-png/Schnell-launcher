@@ -393,14 +393,15 @@ output; height grows with results up to 8 visible rows, then scrolls):
   activates and Escape closes. Alt+Space sends the alternate activation
   (`LAUNCHER_ACTIVATION_SECONDARY`): the daemon dispatches it by type —
   applications launch, then the daemon polls `niri msg -j windows` for the
-  new window (spawned pid, then app_id; a candidate must be stable 1.5 s —
-  some apps recreate their startup window) and moves it to the workspace
-  below (`focus-window --id`, `move-window-to-workspace-down`, then an
-  explicit `focus-workspace` by index; pipe-EOF completion. Focusing below
-  *before* launching was tried first and proved racy for slow-mapping apps,
-  whose windows appear after the UI closes and focus has fallen back; a
-  blind trailing `focus-workspace-down` overshoots because the move itself
-  already switches the focused workspace),
+  new window (spawned pid, then app_id), moves it to the workspace below
+  (`focus-window --id`, `move-window-to-workspace-down`), and verifies/
+  corrects the view by explicit `focus-workspace` index for a few polls
+  (pipe-EOF completion; this absorbs startup-window recreation in apps like
+  PPSSPP without a fixed stability wait. Focusing below *before* launching
+  was tried first and proved racy for slow-mapping apps, whose windows
+  appear after the UI closes and focus has fallen back; a blind trailing
+  `focus-workspace-down` overshoots because the move itself already
+  switches the focused workspace),
   files/directories open their containing folder via `xdg-open`, and
   calculator/web/dictionary results are rejected with an error.
 - Ctrl+A selects all (the next printable replaces it). Ctrl+V pastes the Wayland
