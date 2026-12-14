@@ -5,6 +5,12 @@
  * over IPC, and exits on activation or Escape. If the daemon is
  * not running it is auto-started (sibling binary) in the
  * background while the empty UI is already on screen.
+ *
+ * Single instance: before any Wayland surface exists, this
+ * process takes the instance lock (instance.c). When a window
+ * is already open the lock is held, so this invocation just
+ * wakes the existing window to re-focus it and exits — no
+ * duplicate windows stacking up.
  */
 
 #include <stdio.h>
@@ -20,7 +26,8 @@ static void usage(FILE *out)
 		"Usage: schnell [--version|--help]\n"
 		"  Opens the Wayland search surface and connects to\n"
 		"  schnelld over $XDG_RUNTIME_DIR/launcher.sock\n"
-		"  (auto-starting it when needed).\n"
+		"  (auto-starting it when needed). Running it again\n"
+		"  while open just focuses the existing window.\n"
 		"Environment: LAUNCHER_SOCK, LAUNCHER_DAEMON_BIN\n");
 }
 
@@ -47,6 +54,25 @@ int main(int argc, char **argv)
 	if (ui == NULL) {
 		fprintf(stderr, "schnell: out of memory\n");
 		return 1;
+	}
+	{
+		bool already_running = false;
+
+		if (!launcher_ui_instance_try_acquire(&ui->instance,
+						      &already_running)) {
+			if (already_running) {
+				/* A window is already open: wake
+				 * it to re-focus and exit without
+				 * creating a second surface (which
+				 * would also queue on the daemon's
+				 * backlog until the first closed). */
+				(void)launcher_ui_instance_wake_existing();
+				free(ui);
+				return 0;
+			}
+			/* Guard unavailable: fail open (ui->instance
+			 * stays NULL) rather than refuse to launch. */
+		}
 	}
 	if (!ui_init(ui)) {
 		fprintf(stderr, "schnell: failed to initialise "

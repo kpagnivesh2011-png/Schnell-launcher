@@ -765,6 +765,11 @@ void ui_destroy(launcher_ui *ui)
 	launcher_ipc_client_destroy(ui->ipc);
 	launcher_strbuf_deinit(&ui->query);
 	launcher_strbuf_deinit(&ui->paste_text);
+	/* Released late: the flock must stay held until the
+	 * surface is gone, or a fresh invocation could overlap
+	 * this one's teardown. */
+	launcher_ui_instance_release(ui->instance);
+	ui->instance = NULL;
 	if (ui->display != NULL) {
 		wl_display_disconnect(ui->display);
 		ui->display = NULL;
@@ -821,11 +826,12 @@ int ui_run(launcher_ui *ui)
 	}
 
 	while (!ui->done) {
-		struct pollfd fds[3];
+		struct pollfd fds[4];
 		nfds_t nfds = 0;
 		int display_index;
 		int ipc_index = -1;
 		int paste_index = -1;
+		int instance_index = -1;
 		int timeout;
 		int rc;
 
@@ -863,6 +869,14 @@ int ui_run(launcher_ui *ui)
 		if (ui->paste_read_fd >= 0) {
 			paste_index = (int)nfds;
 			fds[nfds].fd = ui->paste_read_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
+		if (launcher_ui_instance_fd(ui->instance) >= 0) {
+			instance_index = (int)nfds;
+			fds[nfds].fd =
+				launcher_ui_instance_fd(ui->instance);
 			fds[nfds].events = POLLIN;
 			fds[nfds].revents = 0;
 			nfds++;
@@ -941,6 +955,15 @@ int ui_run(launcher_ui *ui)
 		if (paste_index >= 0 && rc > 0 &&
 		    (fds[paste_index].revents & (POLLIN | POLLHUP)) != 0) {
 			ui_clipboard_paste_readable(ui);
+		}
+
+		/* Single-instance wake-up: a second invocation
+		 * wants this window focused (handled below via
+		 * the recreate path; query state untouched). */
+		if (instance_index >= 0 && rc > 0 &&
+		    (fds[instance_index].revents & POLLIN) != 0 &&
+		    launcher_ui_instance_handle_wakeup(ui->instance)) {
+			ui_layer_focus(ui);
 		}
 
 		ui_keyboard_repeat_tick(ui);

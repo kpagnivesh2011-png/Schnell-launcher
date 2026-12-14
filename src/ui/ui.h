@@ -14,6 +14,7 @@
 
 #include "launcher/ipc.h"
 #include "launcher/strbuf.h"
+#include "../client/instance.h"
 
 /*
  * Native Wayland UI state (internal, plan §11). One rectangle:
@@ -121,6 +122,11 @@ typedef struct {
 
 	/* IPC */
 	launcher_ipc_client *ipc;
+	/* Single-instance guard: non-NULL while this process is
+	 * the one live window; a second invocation wakes it via
+	 * the control socket and exits (may be NULL when the
+	 * guard was unavailable, i.e. failed open). */
+	launcher_ui_instance *instance;
 	int64_t ipc_retry_ms; /* next connect-retry deadline (-1 = now) */
 	int64_t ipc_retry_delay_ms; /* current backoff step (10..200 ms) */
 	double wheel_accum;	       /* fractional wheel-step accumulator */
@@ -178,6 +184,7 @@ int ui_desired_height(const launcher_ui *ui);
 /* layer_shell.c */
 bool ui_layer_create_surface(launcher_ui *ui);
 void ui_layer_destroy_surface(launcher_ui *ui);
+void ui_layer_focus(launcher_ui *ui); /* re-invocation while open */
 void ui_layer_update_size(launcher_ui *ui); /* set_size/set_margin when changed */
 
 /* input.c */

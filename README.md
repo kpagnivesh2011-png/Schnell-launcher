@@ -93,6 +93,8 @@ systemctl --user enable --now schnelld
 ## Usage
 
 Open Schnell and start typing. The first result is pre-selected.
+Launching it again while it is already open just focuses the
+existing window (query untouched) instead of opening another.
 
 | You type | You get |
 | --- | --- |

@@ -38,6 +38,7 @@ COMMON_OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(COMMON_SOURCES))
 DAEMON_OBJECTS := $(BUILD_DIR)/daemon/main.o \
 	$(BUILD_DIR)/daemon/service.o $(BUILD_DIR)/daemon/ipc_server.o
 IPC_CLIENT_OBJECT := $(BUILD_DIR)/client/ipc_client.o
+INSTANCE_OBJECT := $(BUILD_DIR)/client/instance.o
 UI_SOURCES := src/ui/wayland.c src/ui/layer_shell.c src/ui/keyboard.c \
 	src/ui/input.c src/ui/render.c
 UI_OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(UI_SOURCES)) \
@@ -88,12 +89,13 @@ CORE_OBJECTS := $(COMMON_OBJECTS) $(MATCHER_OBJECTS) $(ENGINE_OBJECTS) \
 # Test binaries also link the daemon service + IPC endpoints so
 # tests/test_ipc.c can exercise the real client/server pair.
 IPC_LINK_OBJECTS := $(BUILD_DIR)/daemon/service.o \
-	$(BUILD_DIR)/daemon/ipc_server.o $(IPC_CLIENT_OBJECT)
+	$(BUILD_DIR)/daemon/ipc_server.o $(IPC_CLIENT_OBJECT) \
+	$(INSTANCE_OBJECT)
 
 TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
 	test_string_util test_logging test_time test_matcher test_search \
 	test_ranking test_indexer test_database test_watcher test_index_system \
-	test_applications test_calculator test_web test_ipc
+	test_applications test_calculator test_web test_ipc test_instance
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 
@@ -155,7 +157,7 @@ $(PROTO_DIR)/xdg-shell-protocol.o: $(PROTO_DIR)/xdg-shell-protocol.c $(PROTO_HDR
 
 $(UI_BIN): $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) | $(BUILD_DIR)
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -o $@ $(UI_LIBS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(UI_OBJECTS) $(PROTO_DIR)/wlr-layer-shell-unstable-v1-protocol.o $(PROTO_DIR)/xdg-shell-protocol.o $(IPC_CLIENT_OBJECT) $(INSTANCE_OBJECT) $(COMMON_OBJECTS) $(MATCHER_OBJECTS) -o $@ $(UI_LIBS) $(LDLIBS)
 
 # UI sources need the generated layer-shell header; $< stays the .c file.
 $(BUILD_DIR)/ui/%.o: src/ui/%.c $(PROTO_HDR) | $(BUILD_DIR) $(PROTO_DIR)

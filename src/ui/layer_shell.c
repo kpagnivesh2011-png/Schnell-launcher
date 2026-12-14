@@ -103,6 +103,26 @@ bool ui_layer_create_surface(launcher_ui *ui)
 	return true;
 }
 
+/* A second invocation asked us to come forward. Wayland gives
+ * clients no way to request focus for an existing surface, and
+ * compositors grant keyboard focus to the newest exclusive
+ * layer surface, so re-stamp exclusivity and recreate the
+ * surface (the main loop's recreate path, also used on output
+ * removal). Query/results/selection live in launcher_ui, not
+ * the surface, so they survive untouched. */
+void ui_layer_focus(launcher_ui *ui)
+{
+	if (ui == NULL || ui->layer_surface == NULL ||
+	    ui->surface == NULL) {
+		return;
+	}
+	zwlr_layer_surface_v1_set_keyboard_interactivity(
+		ui->layer_surface,
+		ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+	ui->recreate_surface = true;
+	ui_render_invalidate(ui);
+}
+
 void ui_layer_destroy_surface(launcher_ui *ui)
 {
 	if (ui == NULL) {

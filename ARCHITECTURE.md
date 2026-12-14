@@ -50,8 +50,9 @@ src/web/            google_url.c (percent-encoded URL building,
 src/daemon/         schnelld: main.c (entry/options), service.c
                     (index+apps+engine wiring, activation dispatch),
                     ipc_server.c (socket accept/serve loop)
-src/client/         GUI entry point (main.c) and the non-blocking IPC
-                    client (ipc_client.c)
+src/client/         GUI entry point (main.c), the non-blocking IPC
+                    client (ipc_client.c) and the single-instance
+                    guard (instance.c)
 src/ui/             Wayland UI: wayland.c (globals/outputs/main poll loop),
                     layer_shell.c (overlay surface), keyboard.c (xkb,
                     repeat, clipboard), input.c (query editing/selection),
@@ -324,6 +325,17 @@ empty-`PATH` activation failure.
 `zwlr-layer-shell-unstable-v1` on the **overlay** layer (so it stays above
 fullscreen windows on niri), xkbcommon, Cairo over double-buffered `wl_shm`, and
 FreeType + fontconfig via cairo-ft for a single fixed `sans` font.
+
+It is single-instance (`src/client/instance.c`): before creating any surface
+it takes an exclusive `flock` on `<daemon-socket>.ui.lock` and binds a wakeup
+datagram socket at `<daemon-socket>.ui`. A second invocation finds the lock
+held, sends one wake datagram, and exits without a window (instead of stacking
+a surface that would queue on the daemon's backlog); the running instance
+drains the datagram in its poll loop and recreates its layer surface so the
+compositor re-grants it exclusive keyboard focus, query state untouched. The
+lock releases on exit or death, so a crashed instance never blocks the next
+launch; if the guard itself is unavailable the UI fails open and launches
+normally.
 
 ### Layout
 
