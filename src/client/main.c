@@ -28,7 +28,8 @@ static void usage(FILE *out)
 		"  schnelld over $XDG_RUNTIME_DIR/launcher.sock\n"
 		"  (auto-starting it when needed). Running it again\n"
 		"  while open just focuses the existing window.\n"
-		"Environment: LAUNCHER_SOCK, LAUNCHER_DAEMON_BIN\n");
+		"Environment: LAUNCHER_SOCK, LAUNCHER_DAEMON_BIN, "
+		"LAUNCHER_UI_STATE\n");
 }
 
 int main(int argc, char **argv)

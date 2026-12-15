@@ -40,6 +40,21 @@ void ui_request_close(launcher_ui *ui, int exit_code)
 	}
 }
 
+/* Persist a dragged position (best-effort: no state path or
+ * I/O failure just means the next launch recentres). Only
+ * called on drag end / destroy, never per motion event. */
+static void ui_position_persist(launcher_ui *ui)
+{
+	if (ui == NULL || !ui->pos_dirty) {
+		return;
+	}
+	if (launcher_window_state_save_default(ui->pos_x, ui->pos_y)) {
+		ui->pos_dirty = false;
+	} else {
+		LAUNCHER_LOG_ERROR("ui: cannot save window position");
+	}
+}
+
 /* ---------------- outputs ---------------- */
 
 static int add_output(launcher_ui *ui)
@@ -118,7 +133,10 @@ static void output_done(void *data, struct wl_output *output)
 			ui->chosen_output = index;
 		}
 		if (ui->layer_surface != NULL) {
-			ui->requested_width = 0; /* recenter on this output */
+			/* Force a reapply: default placement
+			 * recentres on the new output, a custom
+			 * position is re-clamped into it. */
+			ui->requested_width = 0;
 			ui_layer_update_size(ui);
 		}
 	}
@@ -220,7 +238,7 @@ int ui_desired_width(const launcher_ui *ui)
 
 int ui_desired_height(const launcher_ui *ui)
 {
-	return UI_INPUT_HEIGHT +
+	return UI_DRAG_HEIGHT + UI_INPUT_HEIGHT +
 	       (int)ui_visible_rows(ui) * UI_ROW_HEIGHT;
 }
 
@@ -372,11 +390,13 @@ static void hover_row(launcher_ui *ui)
 	int row;
 	size_t index;
 
-	if (ui->pointer_y < (double)UI_INPUT_HEIGHT ||
+	if (ui->pointer_y <
+		    (double)(UI_DRAG_HEIGHT + UI_INPUT_HEIGHT) ||
 	    ui->result_count == 0) {
 		return;
 	}
-	row = (int)((ui->pointer_y - (double)UI_INPUT_HEIGHT) /
+	row = (int)((ui->pointer_y -
+		     (double)(UI_DRAG_HEIGHT + UI_INPUT_HEIGHT)) /
 		    (double)UI_ROW_HEIGHT);
 	if (row < 0 || row >= (int)ui_visible_rows(ui)) {
 		return;
@@ -385,6 +405,55 @@ static void hover_row(launcher_ui *ui)
 	if (index < ui->result_count && index != ui->selected) {
 		ui->selected = index;
 		ui_render_invalidate(ui);
+	}
+}
+
+/* Drag moves are applied once per input batch, not per
+ * motion event. Positioning is absolute from the drag-begin
+ * origin (see launcher_window_drag_apply): on niri the
+ * surface-local coords stay relative to that origin for the
+ * whole drag, so the newest coords always give the exact
+ * position regardless of apply/commit timing — applying per
+ * batch (input rate) is smooth and lag-free. (Delta-from-
+ * grab models measured on niri either accelerate away from
+ * the cursor, when locals don't rebase, or bunch up waiting
+ * for frame callbacks that margin-only commits don't fire.) */
+/* Temporary diagnostics (LAUNCHER_DRAG_DEBUG=1): motion-event
+ * locals, frame callbacks, and applied positions. */
+static bool ui_drag_debug(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0) {
+		enabled = getenv("LAUNCHER_DRAG_DEBUG") != NULL ? 1 : 0;
+	}
+	return enabled != 0;
+}
+
+static void ui_drag_apply_latest(launcher_ui *ui)
+{
+	int new_x;
+	int new_y;
+
+	if (!ui->drag.active) {
+		return;
+	}
+	if (ui_drag_debug()) {
+		fprintf(stderr,
+			"[drag] t=%lld apply latest=%.2f,%.2f "
+			"grab=%.2f,%.2f ref=%d,%d pos=%d,%d\n",
+			(long long)ui_now_ms(), ui->drag.latest_x,
+			ui->drag.latest_y, ui->drag.grab_x, ui->drag.grab_y,
+			ui->drag.ref_x, ui->drag.ref_y, ui->drag.x,
+			ui->drag.y);
+	}
+	if (launcher_window_drag_apply(&ui->drag, ui_desired_width(ui),
+				       ui_desired_height(ui),
+				       ui_output_logical_width(ui),
+				       ui_output_logical_height(ui), &new_x,
+				       &new_y)) {
+		ui->pos_dirty = true;
+		ui_layer_move_to(ui, new_x, new_y);
 	}
 }
 
@@ -404,10 +473,18 @@ static void pointer_enter(void *data, struct wl_pointer *pointer,
 static void pointer_leave(void *data, struct wl_pointer *pointer,
 			  uint32_t serial, struct wl_surface *surface)
 {
-	(void)data;
+	launcher_ui *ui = data;
+
 	(void)pointer;
 	(void)serial;
 	(void)surface;
+	/* Escaped the surface mid-drag (e.g. clamped edge): end
+	 * the drag here and keep the position reached. */
+	if (ui->drag.active) {
+		ui_drag_apply_latest(ui);
+		launcher_window_drag_end(&ui->drag);
+		ui_position_persist(ui);
+	}
 }
 
 static void pointer_motion(void *data, struct wl_pointer *pointer,
@@ -419,6 +496,19 @@ static void pointer_motion(void *data, struct wl_pointer *pointer,
 	(void)time;
 	ui->pointer_x = wl_fixed_to_double(x);
 	ui->pointer_y = wl_fixed_to_double(y);
+	if (ui->drag.active) {
+		if (ui_drag_debug()) {
+			fprintf(stderr, "[drag] t=%lld motion local=%.2f,%.2f\n",
+				(long long)ui_now_ms(), ui->pointer_x,
+				ui->pointer_y);
+		}
+		/* Record only; the main loop applies the latest
+		 * once per dispatch batch (see above). No hover,
+		 * no redraw, no allocation here. */
+		launcher_window_drag_offer(&ui->drag, ui->pointer_x,
+					   ui->pointer_y);
+		return;
+	}
 	hover_row(ui);
 }
 
@@ -431,10 +521,29 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
 	(void)pointer;
 	(void)time;
 	ui->pointer_serial = serial;
-	if (button == 272 /* BTN_LEFT */ &&
-	    state == WL_POINTER_BUTTON_STATE_PRESSED) {
-		hover_row(ui);
-		ui_input_activate_selected(ui);
+	if (button == 272 /* BTN_LEFT */) {
+		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+			if (ui->pointer_y < (double)UI_DRAG_HEIGHT) {
+				/* Drag strip: grab, never activate. */
+				ui->pos_custom = true;
+				launcher_window_drag_begin(
+					&ui->drag, ui->pos_x, ui->pos_y,
+					ui->pointer_x, ui->pointer_y);
+				return;
+			}
+			if (ui->drag.active) {
+				return;
+			}
+			hover_row(ui);
+			ui_input_activate_selected(ui);
+		} else if (state == WL_POINTER_BUTTON_STATE_RELEASED &&
+			   ui->drag.active) {
+			/* Final position must not wait for a frame
+			 * that may never come after release. */
+			ui_drag_apply_latest(ui);
+			launcher_window_drag_end(&ui->drag);
+			ui_position_persist(ui);
+		}
 	}
 }
 
@@ -447,6 +556,9 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
 
 	(void)pointer;
 	(void)time;
+	if (ui->drag.active) {
+		return;
+	}
 	if (axis != 0) { /* WL_POINTER_AXIS_VERTICAL (0); horizontal is 1 */
 		return;
 	}
@@ -674,6 +786,15 @@ bool ui_init(launcher_ui *ui)
 			ui_clipboard_attach_listener(ui);
 		}
 	}
+	{
+		launcher_window_position saved;
+
+		if (launcher_window_state_load_default(&saved)) {
+			ui->pos_x = saved.x;
+			ui->pos_y = saved.y;
+			ui->pos_custom = true;
+		}
+	}
 	ui->ipc = launcher_ipc_client_create(NULL);
 	if (ui->ipc == NULL) {
 		return false;
@@ -692,6 +813,9 @@ void ui_destroy(launcher_ui *ui)
 	if (ui == NULL) {
 		return;
 	}
+	/* A drag interrupted by close (e.g. Escape mid-drag)
+	 * still keeps the position it reached. */
+	ui_position_persist(ui);
 	ui_layer_destroy_surface(ui);
 	if (ui->data_device != NULL) {
 		wl_data_device_destroy(ui->data_device);
@@ -900,6 +1024,15 @@ int ui_run(launcher_ui *ui)
 		} else {
 			wl_display_cancel_read(ui->display);
 			(void)wl_display_dispatch_pending(ui->display);
+		}
+
+		/* Drag: apply the newest coords from the batch
+		 * just dispatched (absolute positioning makes
+		 * this timing-independent; see above). The
+		 * commit goes out at the top of the next
+		 * iteration, before the next poll. */
+		if (ui->drag.active) {
+			ui_drag_apply_latest(ui);
 		}
 
 		/* IPC: connect retries, then drain + consume slots. */

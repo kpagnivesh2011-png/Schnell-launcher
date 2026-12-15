@@ -14,6 +14,7 @@
 
 #include "launcher/ipc.h"
 #include "launcher/strbuf.h"
+#include "launcher/window_state.h"
 #include "../client/instance.h"
 
 /*
@@ -32,6 +33,7 @@
 #define UI_DEFAULT_WIDTH 600
 #define UI_MIN_WIDTH 280
 #define UI_EDGE_MARGIN 16
+#define UI_DRAG_HEIGHT 12 /* top drag strip (grip dots) */
 #define UI_INPUT_HEIGHT 52
 #define UI_ROW_HEIGHT 52
 #define UI_MAX_VISIBLE 8
@@ -70,6 +72,18 @@ typedef struct {
 	bool surface_closed;
 	int requested_width; /* last size sent via set_size */
 	int requested_height;
+	/* Window position = layer margins from the output's
+	 * top-left (logical px). pos_custom is set once a saved
+	 * or dragged position exists; until then the surface is
+	 * centred exactly as before. requested_margin_* is the
+	 * last pair sent via set_margin (redundant-commit skip). */
+	int pos_x;
+	int pos_y;
+	bool pos_custom;
+	bool pos_dirty; /* moved since last successful save */
+	int requested_margin_left;
+	int requested_margin_top;
+	launcher_window_drag drag;
 
 	/* Seat objects */
 	struct wl_keyboard *keyboard;
@@ -186,6 +200,7 @@ bool ui_layer_create_surface(launcher_ui *ui);
 void ui_layer_destroy_surface(launcher_ui *ui);
 void ui_layer_focus(launcher_ui *ui); /* re-invocation while open */
 void ui_layer_update_size(launcher_ui *ui); /* set_size/set_margin when changed */
+void ui_layer_move_to(launcher_ui *ui, int x, int y); /* drag: margins + commit */
 
 /* input.c */
 void ui_input_on_query_changed(launcher_ui *ui);

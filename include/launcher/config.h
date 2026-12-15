@@ -23,6 +23,14 @@
 #define LAUNCHER_DEFAULT_VISIBLE_RESULTS 8
 
 /*
+ * Recent-activity store bounds: recent_items is pruned to
+ * this many entries on every record; the empty-query list
+ * shows at most LAUNCHER_DEFAULT_VISIBLE_RESULTS (the normal
+ * results cap), most recent first.
+ */
+#define LAUNCHER_RECENT_MAX_STORED 50
+
+/*
  * Ranking weights (plan §6.2/§3.7). These are internal starting
  * weights, not user settings: §6.2 says to build a test corpus and
  * adjust from real use. Exact/prefix tiers and the web-last rule are

@@ -25,6 +25,7 @@ typedef struct launcher_daemon_service launcher_daemon_service;
 
 typedef struct {
 	const char *db_path; /* NULL -> XDG cache launcher/index.sqlite */
+	const char *recent_db_path; /* NULL -> <db_path>.recent */
 	const char *const *roots; /* NULL/0 -> $HOME */
 	size_t root_count;
 	const char *const *application_dirs; /* NULL/0 -> standard XDG */

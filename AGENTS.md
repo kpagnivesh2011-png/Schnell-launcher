@@ -74,7 +74,7 @@ when a feature seems to fight them, the feature loses.
 ```sh
 make            # release: build/release/{schnelld,schnell-cli,schnell}
 make ui         # GUI only        make cli   # CLI only
-make test       # build + run all 20 unit suites in tests/
+make test       # build + run all 23 unit suites in tests/
 make cli-test   # smoke test: tests/cli_smoke.sh against schnell-cli
 make debug      # MODE=debug (-O0 -g) into build/debug/
 make clean
@@ -116,7 +116,7 @@ src/ui/             Wayland UI: surface, keyboard/input, cairo rendering
 tools/              schnell-cli harness
 protocols/          vendored wlr-layer-shell XML (code generated into build dir)
 vendor/fzy/         vendored fzy scoring code (MIT, third-party — do not edit)
-tests/              20 unit/integration suites + cli_smoke.sh
+tests/              23 unit/integration suites + cli_smoke.sh
 assets/             icon/logo/screenshot
 packaging/systemd/  schnelld.service (user unit; ExecStart=schnelld)
 docs in root:       README.md (users), ARCHITECTURE.md (design), this file
@@ -145,6 +145,8 @@ read the header before using a module):
 | `database.h` | SQLite layer (schema v1, WAL, batched transactions, corruption recovery) |
 | `watcher.h` | inotify incremental updates |
 | `index_system.h` | Coordinator: scanner+DB+watcher lifecycle, snapshots/changelog |
+| `recent_history.h` | Recent-activity MRU store (own SQLite file beside the index DB; kind+key upsert, newest-first list, prune-on-record, corrupt-backup recovery) |
+| `window_state.h` | Persisted UI window position: output clamping, surface-local drag arithmetic, tiny state-file load/save (client-only) |
 | `applications.h` | XDG discovery, desktop-entry records, aliases, launch |
 | `ipc.h` | Wire protocol (full frame layout documented in the header), client endpoint API |
 
@@ -157,7 +159,7 @@ Implementation (`src/`):
 | calculator | `lexer.c` (150), `parser.c` (286), `format.c` (26), `calculator_internal.h` | Bounded recursive descent; `+ - * / % ^`, parens, unary; depth 64 |
 | web | `google_url.c` (154) | Percent-encoding, `?` handling, `xdg-open` via `posix_spawnp` |
 | dictionary | `dictionary.c` (600) | Prefix detection; spawns `sdcv -n -e -j --utf8-output -- <term>`, pipe-capped, polled cancellation; JSON/plain parsing |
-| indexer | `scanner.c` (961), `database.c` (1499), `watcher.c` (1584), `index_system.c` (932), `ignore.c/.h` (420) | Parallel traversal + gitignore rules; SQLite store; inotify batching/overflow rescan; coordinator thread |
+| indexer | `scanner.c` (961), `database.c` (1499), `watcher.c` (1584), `index_system.c` (932), `ignore.c/.h` (420), `recent_history.c` | Parallel traversal + gitignore rules; SQLite store; inotify batching/overflow rescan; coordinator thread; recent-activity MRU store (own `<db>.recent` SQLite file) |
 | applications | `desktop_entry.c` (713), `discovery.c` (467), `application_index.c` (325), `launch.c` (289), `applications_internal.h` | Desktop Entry spec parser; XDG precedence/filtering; engine registration; field-code expansion + `posix_spawn[p]` |
 | daemon | `service.c` (2224), `ipc_server.c` (668), `main.c` (228), `service.h`, `ipc_server.h` | Wiring + catalogue sync thread + activation dispatch; socket accept/serve loop (one client at a time); CLI flags/env |
 | client | `ipc_client.c` (830), `instance.c` (277) + `.h`, `main.c` (88) | Non-blocking IPC endpoint, daemon auto-spawn; single-instance flock + wake socket; thin GUI entry point |
@@ -289,7 +291,20 @@ them before submitting another query.
   loop (cairo + FreeType single `sans` font, no icons). The first output the
   compositor reports is used (Wayland has no “focused output” — known
   multi-monitor limitation). Activation failures are logged to stderr and the
-  UI **stays open** so another result can be picked.
+  UI **stays open** so another result can be picked. A 12 px drag strip
+  (three grip dots) tops the surface: dragging there moves the window via
+  layer margins + commit only (`ui_layer_move_to`, no redraw); the position
+  is clamped whole-window to the output and persisted client-side on drag
+  release (`launcher/window_state.h`; custom positions are never recentred,
+  only re-clamped, and survive surface recreation).
+- **Recent activity:** successful NORMAL activations of apps/files/dirs (and
+  successful secondary *app* launches) are recorded daemon-side after the
+  launch succeeds; calculator/web/dictionary and failures never are. The
+  exact empty query bypasses the engine in `service.c` and serves the MRU
+  (≤8 shown, 50 stored in `<db>.recent`, resolved live — gone entries
+  skipped) through the normal RESULTS cache, so typing/clearing/activation
+  semantics are unchanged. History is best-effort: a missing/corrupt store
+  degrades to the old empty state, never a startup failure.
 - **Single instance:** before creating any surface the client `flock`s
   `<socket>.ui.lock` and binds a wakeup datagram socket at `<socket>.ui`.
   A second invocation sends one wake datagram and exits 0; the running instance
@@ -307,7 +322,8 @@ Daemon/CLI flags: `--db`, `--root` (repeatable), `--app-dir` (repeatable),
 
 Environment: `LAUNCHER_SOCK` (both), `LAUNCHER_DB`, `LAUNCHER_ROOT`
 (daemon/CLI), `LAUNCHER_DAEMON_BIN` (client override for the auto-started
-daemon binary), `XDG_CACHE_HOME`/`HOME` (default DB:
+daemon binary), `LAUNCHER_UI_STATE` (client window-position file override;
+default `$XDG_CONFIG_HOME/launcher/ui-state`), `XDG_CACHE_HOME`/`HOME` (default DB:
 `<cache>/launcher/index.sqlite`), `XDG_RUNTIME_DIR` (default socket),
 `XDG_DATA_HOME`/`XDG_DATA_DIRS` + `XDG_CURRENT_DESKTOP` (app discovery),
 `STARDICT_DATA_DIR` + `HOME/.stardict/dic` (consumed by `sdcv` itself).
@@ -348,7 +364,7 @@ daemon binary), `XDG_CACHE_HOME`/`HOME` (default DB:
 
 ## Tests
 
-`make test` builds and runs 20 suites (each `tests/test_*.c` is its own binary
+`make test` builds and runs 23 suites (each `tests/test_*.c` is its own binary
 with its own `main`):
 
 | Suite | Covers |
@@ -365,6 +381,9 @@ with its own `main`):
 | `test_applications` | XDG precedence/filtering/localisation, aliases, launching (incl. actions, terminal gating) with fake executables |
 | `test_ipc` | Frame codec bounds, malformed frames, socket permissions, and full daemon+client integration over a real Unix socket in-process (fake `xdg-open`/`sdcv` scripts on a temp `PATH`, stale-generation rejection, empty-PATH failures, progressive catalogue states) |
 | `test_instance` | Lock contention, wake delivery/draining, release, and the CLOEXEC regression (re-exec probe must acquire after the holder releases) |
+| `test_recent_history` | MRU store: ordering, dedup move-to-front, kind-distinct keys, prune cap, persistence, corrupt-file backup/recovery |
+| `test_recent` | Service-level recents: recorded only on successful app/file/dir activation (not calculator/failed), recent activation + reorder, typing/clearing transitions, restart persistence |
+| `test_window_state` | Position clamp edges, surface-local drag sequences (incl. clamp overshoot/reverse with no drift), state-file roundtrip/garbage/nested-save, default-path env resolution |
 
 Testing patterns established in the suites:
 

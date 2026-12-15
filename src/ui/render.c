@@ -650,7 +650,7 @@ static bool ensure_buffers(launcher_ui *ui, int *out_scale)
 	}
 	width_px = ui->surf_width * scale;
 	height_px = ui->surf_height * scale;
-	max_height_px = (UI_INPUT_HEIGHT +
+	max_height_px = (UI_DRAG_HEIGHT + UI_INPUT_HEIGHT +
 			 UI_MAX_VISIBLE * UI_ROW_HEIGHT) *
 			scale;
 	cap_height_px = height_px > max_height_px ? height_px
@@ -807,6 +807,22 @@ void ui_render_draw(launcher_ui *ui)
 	cairo_set_line_width(cr, 1.0);
 	cairo_stroke(cr);
 
+	/* Drag grip: three quiet dots centred in the top strip,
+	 * the only mouse affordance (press there + move drags). */
+	{
+		double grip_x = width / 2.0;
+		double grip_y = (double)UI_DRAG_HEIGHT / 2.0;
+		int dot;
+
+		cairo_set_source_rgba(cr, COLOUR_SUB_R, COLOUR_SUB_G,
+				      COLOUR_SUB_B, 0.55);
+		for (dot = -1; dot <= 1; dot++) {
+			cairo_arc(cr, grip_x + (double)dot * 9.0, grip_y,
+				  1.6, 0.0, 2.0 * M_PI);
+			cairo_fill(cr);
+		}
+	}
+
 	/* Input text. */
 	{
 		cairo_font_extents_t font_extents;
@@ -837,7 +853,8 @@ void ui_render_draw(launcher_ui *ui)
 
 		apply_font(cr, ui, 17.0);
 		cairo_font_extents(cr, &font_extents);
-		baseline = (double)UI_INPUT_HEIGHT / 2.0 +
+		baseline = (double)UI_DRAG_HEIGHT +
+			   (double)UI_INPUT_HEIGHT / 2.0 +
 			   (font_extents.ascent - font_extents.descent) /
 				   2.0;
 		if (ui->query.len == 0) {
@@ -867,7 +884,8 @@ void ui_render_draw(launcher_ui *ui)
 				cairo_fill(cr);
 			}
 			cairo_save(cr);
-			cairo_rectangle(cr, (double)UI_PADDING, 0.0, avail,
+			cairo_rectangle(cr, (double)UI_PADDING,
+					(double)UI_DRAG_HEIGHT, avail,
 					(double)UI_INPUT_HEIGHT);
 			cairo_clip(cr);
 			cairo_set_source_rgba(cr, COLOUR_TEXT_R, COLOUR_TEXT_G,
@@ -895,6 +913,7 @@ void ui_render_draw(launcher_ui *ui)
 			apply_font(cr, ui, 11.0);
 			cairo_font_extents(cr, &small_extents);
 			small_baseline =
+				(double)UI_DRAG_HEIGHT +
 				(double)UI_INPUT_HEIGHT / 2.0 +
 				(small_extents.ascent - small_extents.descent) /
 					2.0;
@@ -911,7 +930,8 @@ void ui_render_draw(launcher_ui *ui)
 	/* Separator under the input when results are present. */
 	if (ui->result_count > 0) {
 		cairo_rectangle(cr, (double)UI_PADDING,
-				(double)UI_INPUT_HEIGHT - 1.0,
+				(double)(UI_DRAG_HEIGHT + UI_INPUT_HEIGHT) -
+					1.0,
 				width - 2.0 * (double)UI_PADDING, 1.0);
 		cairo_set_source_rgba(cr, COLOUR_BORDER_R, COLOUR_BORDER_G,
 				      COLOUR_BORDER_B, COLOUR_BORDER_A);
@@ -931,7 +951,8 @@ void ui_render_draw(launcher_ui *ui)
 			break;
 		}
 		result = &ui->results[index];
-		y0 = (double)UI_INPUT_HEIGHT + (double)row * (double)UI_ROW_HEIGHT;
+		y0 = (double)(UI_DRAG_HEIGHT + UI_INPUT_HEIGHT) +
+		     (double)row * (double)UI_ROW_HEIGHT;
 		avail = width - 2.0 * (double)UI_PADDING;
 		selected = index == ui->selected;
 		if (selected) {

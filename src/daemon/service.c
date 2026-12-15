@@ -34,6 +34,7 @@
 #include "launcher/indexer.h"
 #include "launcher/logging.h"
 #include "launcher/memory.h"
+#include "launcher/recent_history.h"
 #include "launcher/search.h"
 #include "launcher/strbuf.h"
 #include "launcher/time_util.h"
@@ -105,6 +106,24 @@ struct launcher_daemon_service {
 	size_t cache_count;
 	uint64_t cache_generation;
 	bool cache_valid;
+
+	/* Recent activity (see launcher/recent_history.h): the
+	 * persisted store plus an in-memory MRU mirror, newest
+	 * first, so the empty query never touches SQL. Entries
+	 * are resolved live at display time (gone apps/files are
+	 * skipped). sent_recent_generation dedups empty-query
+	 * RESULTS per client generation like the engine path's
+	 * sent_engine_generation. */
+	launcher_recent_history *recent_history;
+	char *recent_db_path; /* owned */
+	struct {
+		launcher_recent_kind kind;
+		char *key; /* owned: desktop id or absolute path */
+		int64_t last_used_ns;
+	} recent[LAUNCHER_RECENT_MAX_STORED];
+	size_t recent_count;
+	uint64_t sent_recent_generation;
+	bool has_sent_recent;
 
 	int notify_fd; /* catalogue-delta eventfd; -1 if unavailable */
 
@@ -809,6 +828,197 @@ static bool encode_cached_results(launcher_daemon_service *service,
 		return false;
 	}
 	*out_body = body;
+	return true;
+}
+
+/* ---------------- recent activity ---------------- */
+
+static int64_t recent_wall_now_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+		return 0;
+	}
+	return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static void recent_mru_clear(launcher_daemon_service *service)
+{
+	size_t i;
+
+	for (i = 0; i < service->recent_count; i++) {
+		free(service->recent[i].key);
+		service->recent[i].key = NULL;
+	}
+	service->recent_count = 0;
+}
+
+static void recent_load_cb(void *context, const launcher_recent_entry *entry)
+{
+	launcher_daemon_service *service = context;
+	char *key;
+
+	if (service->recent_count >= LAUNCHER_RECENT_MAX_STORED) {
+		return;
+	}
+	key = launcher_strdup(entry->key);
+	if (key == NULL) {
+		return;
+	}
+	service->recent[service->recent_count].kind = entry->kind;
+	service->recent[service->recent_count].key = key;
+	service->recent[service->recent_count].last_used_ns =
+		entry->last_used_ns;
+	service->recent_count++;
+}
+
+/* Load the persisted MRU into memory (newest first as listed).
+ * Best-effort: an unavailable store just means no recents. */
+static void recent_mru_load(launcher_daemon_service *service)
+{
+	recent_mru_clear(service);
+	if (service->recent_history == NULL) {
+		return;
+	}
+	(void)launcher_recent_history_list(
+		service->recent_history, LAUNCHER_RECENT_MAX_STORED,
+		recent_load_cb, service);
+}
+
+/* Record one successful activation: persist (best-effort,
+ * never fails the activation) and move-to-front in memory. */
+static void service_recent_record(launcher_daemon_service *service,
+				  launcher_recent_kind kind, const char *key)
+{
+	int64_t now_ns = recent_wall_now_ns();
+	char *copy;
+	size_t i;
+
+	if (service == NULL || key == NULL || key[0] == '\0') {
+		return;
+	}
+	if (service->recent_history != NULL &&
+	    !launcher_recent_history_record(service->recent_history, kind,
+					    key, now_ns,
+					    LAUNCHER_RECENT_MAX_STORED)) {
+		LAUNCHER_LOG_ERROR("daemon: recording recent activity "
+				   "failed for %s",
+				   key);
+	}
+	for (i = 0; i < service->recent_count; i++) {
+		if (service->recent[i].kind == kind &&
+		    strcmp(service->recent[i].key, key) == 0) {
+			free(service->recent[i].key);
+			memmove(&service->recent[i], &service->recent[i + 1],
+				(service->recent_count - i - 1) *
+					sizeof(service->recent[0]));
+			service->recent_count--;
+			break;
+		}
+	}
+	if (service->recent_count >= LAUNCHER_RECENT_MAX_STORED) {
+		service->recent_count--;
+		free(service->recent[service->recent_count].key);
+		service->recent[service->recent_count].key = NULL;
+	}
+	copy = launcher_strdup(key);
+	if (copy == NULL) {
+		return;
+	}
+	memmove(&service->recent[1], &service->recent[0],
+		service->recent_count * sizeof(service->recent[0]));
+	service->recent[0].kind = kind;
+	service->recent[0].key = copy;
+	service->recent[0].last_used_ns = now_ns;
+	service->recent_count++;
+}
+
+/* Build the activation cache from recent activity for an
+ * empty query. Entries are resolved live: applications by
+ * desktop id (skipped when gone/unavailable), files by index
+ * lookup (skipped when no longer indexed). Same ownership
+ * and failure semantics as cache_store(). */
+static bool cache_store_recent(launcher_daemon_service *service)
+{
+	size_t count = 0;
+	size_t i;
+
+	cache_clear(service);
+	for (i = 0; i < service->recent_count &&
+		    count < SERVICE_MAX_RESULTS;
+	     i++) {
+		cached_result *entry = &service->cache[count];
+		bool ok = false;
+
+		memset(entry, 0, sizeof(*entry));
+		if (service->recent[i].kind ==
+		    LAUNCHER_RECENT_APPLICATION) {
+			const launcher_application *record =
+				launcher_applications_find(
+					service->apps,
+					service->recent[i].key);
+
+			if (record != NULL && record->available &&
+			    record->desktop_id != NULL &&
+			    record->name != NULL) {
+				entry->type = LAUNCHER_RESULT_APPLICATION;
+				entry->candidate_id =
+					hash_desktop_id(record->desktop_id);
+				entry->title = launcher_strdup(record->name);
+				entry->text =
+					launcher_strdup(record->desktop_id);
+				entry->subtitle = launcher_strdup(
+					record->generic_name != NULL
+						? record->generic_name
+						: record->comment != NULL
+							  ? record->comment
+							  : "");
+				ok = entry->title != NULL &&
+				     entry->subtitle != NULL &&
+				     entry->text != NULL;
+				if (!ok) {
+					service->cache_count = count;
+					cache_clear(service);
+					return false;
+				}
+			}
+		} else {
+			launcher_index_system_entry_info info;
+
+			memset(&info, 0, sizeof(info));
+			if (launcher_index_system_lookup(
+				    service->index_system,
+				    service->recent[i].key, &info)) {
+				entry->type =
+					info.kind == LAUNCHER_ENTRY_DIRECTORY
+						? LAUNCHER_RESULT_DIRECTORY
+						: LAUNCHER_RESULT_FILE;
+				entry->candidate_id = info.id;
+				entry->title =
+					launcher_strdup(info.basename != NULL
+								? info.basename
+								: "");
+				entry->subtitle = parent_path_of(info.path);
+				entry->text = launcher_strdup(info.path);
+				ok = entry->title != NULL &&
+				     entry->subtitle != NULL &&
+				     entry->text != NULL;
+				launcher_index_system_entry_info_clear(&info);
+				if (!ok) {
+					service->cache_count = count;
+					cache_clear(service);
+					return false;
+				}
+			}
+		}
+		if (ok) {
+			count++;
+		}
+	}
+	service->cache_count = count;
+	service->cache_generation = service->latest_client_generation;
+	service->cache_valid = true;
 	return true;
 }
 
@@ -1965,6 +2175,39 @@ launcher_daemon_service *launcher_daemon_service_create(
 		LAUNCHER_LOG_ERROR("daemon: cannot determine database path");
 		goto fail;
 	}
+	/* Recent-activity store next to the index DB by default.
+	 * Best-effort: no parent/store means no recents, never a
+	 * startup failure (the index DB above is the fatal one). */
+	if (config->recent_db_path != NULL) {
+		service->recent_db_path =
+			launcher_strdup(config->recent_db_path);
+	} else {
+		size_t len = strlen(service->db_path) + strlen(".recent") + 1;
+
+		service->recent_db_path = malloc(len);
+		if (service->recent_db_path != NULL) {
+			snprintf(service->recent_db_path, len, "%s.recent",
+				 service->db_path);
+		}
+	}
+	if (service->recent_db_path == NULL ||
+	    !ensure_parent_dir(service->recent_db_path)) {
+		LAUNCHER_LOG_ERROR("daemon: recent activity unavailable "
+				   "(path); continuing without history");
+		free(service->recent_db_path);
+		service->recent_db_path = NULL;
+	} else {
+		service->recent_history = launcher_recent_history_open(
+			service->recent_db_path);
+		if (service->recent_history == NULL) {
+			LAUNCHER_LOG_ERROR("daemon: recent activity "
+					   "unavailable (open %s); "
+					   "continuing without history",
+					   service->recent_db_path);
+		} else {
+			recent_mru_load(service);
+		}
+	}
 	if (!ensure_parent_dir(service->db_path)) {
 		LAUNCHER_LOG_ERROR("daemon: cannot create database directory "
 				   "for %s",
@@ -2102,6 +2345,11 @@ void launcher_daemon_service_destroy(launcher_daemon_service *service)
 	free(service->initial_cursor);
 	mirrored_array_free(service->mirror, service->mirror_len);
 	cache_clear(service);
+	recent_mru_clear(service);
+	launcher_recent_history_close(service->recent_history);
+	service->recent_history = NULL;
+	free(service->recent_db_path);
+	service->recent_db_path = NULL;
 	free(service->current_query);
 	free(service->results);
 	free(service->db_path);
@@ -2145,6 +2393,8 @@ static void session_reset(launcher_daemon_service *service)
 	service->latest_client_generation = 0;
 	service->latest_engine_generation = 0;
 	service->sent_engine_generation = 0;
+	service->sent_recent_generation = 0;
+	service->has_sent_recent = false;
 	service->notified_catalogue_state =
 		LAUNCHER_CATALOGUE_NOT_INITIALIZED;
 	service->has_notified_catalogue_state = false;
@@ -2185,6 +2435,19 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 	if (copy == NULL) {
 		return false;
 	}
+	if (text[0] == '\0') {
+		/* Empty query: recent activity is served from
+		 * memory in poll_results(); the engine (which
+		 * publishes an empty list for "") is bypassed so
+		 * opening/clearing costs no worker wakeup. */
+		free(service->current_query);
+		service->current_query = copy;
+		service->has_current_query = true;
+		service->latest_client_generation = client_generation;
+		service->latest_engine_generation = 0;
+		service->has_sent_recent = false;
+		return true;
+	}
 	engine_generation = launcher_search_submit(service->engine, text);
 	if (engine_generation == 0) {
 		free(copy);
@@ -2195,6 +2458,7 @@ bool launcher_daemon_service_query(launcher_daemon_service *service,
 	service->has_current_query = true;
 	service->latest_client_generation = client_generation;
 	service->latest_engine_generation = engine_generation;
+	service->has_sent_recent = false;
 	return true;
 }
 
@@ -2338,7 +2602,8 @@ static void apply_pending_delta(launcher_daemon_service *service)
 		pthread_mutex_unlock(&service->sync_mutex);
 		applied_any = true;
 	}
-	if (applied_any && service->has_current_query) {
+	if (applied_any && service->has_current_query &&
+	    service->current_query[0] != '\0') {
 		uint64_t fresh = launcher_search_submit(
 			service->engine, service->current_query);
 
@@ -2375,6 +2640,7 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 								NULL);
 
 		if (service->session_active && service->has_current_query &&
+		    service->current_query[0] != '\0' &&
 		    service->sent_engine_generation != 0 &&
 		    service->has_notified_catalogue_state &&
 		    state != service->notified_catalogue_state) {
@@ -2389,6 +2655,42 @@ int launcher_daemon_service_poll_results(launcher_daemon_service *service,
 	}
 	if (!service->session_active || !service->has_current_query) {
 		return 0; /* nothing deliverable to this session */
+	}
+	if (service->current_query[0] == '\0') {
+		/* Recent activity: same RESULTS shape and cache
+		 * semantics as the engine path, built from the
+		 * in-memory MRU. Resent only for a new client
+		 * generation or a catalogue-state transition
+		 * (mirrors the engine resend rules above). */
+		uint64_t revision = 0;
+		uint32_t pending = 0;
+		uint32_t state = service_derive_catalogue_state(
+			service, &revision, &pending);
+
+		(void)pending;
+		if (service->has_sent_recent &&
+		    service->sent_recent_generation ==
+			    service->latest_client_generation &&
+		    service->has_notified_catalogue_state &&
+		    state == service->notified_catalogue_state) {
+			return 0;
+		}
+		if (!cache_store_recent(service)) {
+			return -1;
+		}
+		if (!encode_cached_results(
+			    service, out_body, state, revision,
+			    (uint32_t)launcher_search_candidate_count(
+				    service->engine))) {
+			return -1;
+		}
+		service->notified_catalogue_state = state;
+		service->has_notified_catalogue_state = true;
+		service->sent_recent_generation =
+			service->latest_client_generation;
+		service->has_sent_recent = true;
+		*out_client_generation = service->latest_client_generation;
+		return 1;
 	}
 	if (!launcher_search_try_results(service->engine, service->results,
 					 SERVICE_MAX_RESULTS,
@@ -2711,6 +3013,9 @@ static int activate_application_secondary(launcher_daemon_service *service,
 					      out_error);
 		}
 	}
+	/* Launched and placed: a successful activation. */
+	service_recent_record(service, LAUNCHER_RECENT_APPLICATION,
+			      record->desktop_id);
 	*out_payload = launcher_strdup(record->desktop_id);
 	return *out_payload != NULL ? 1 : -1;
 }
@@ -2828,6 +3133,8 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 					      "failed to launch application",
 					      out_error);
 		}
+		service_recent_record(service, LAUNCHER_RECENT_APPLICATION,
+				      record->desktop_id);
 		*out_payload = launcher_strdup(record->desktop_id);
 		return *out_payload != NULL ? 1 : -1;
 	}
@@ -2838,6 +3145,12 @@ int launcher_daemon_service_activate(launcher_daemon_service *service,
 					      LAUNCHER_IPC_ERR_LAUNCH,
 					      "failed to open file", out_error);
 		}
+		service_recent_record(
+			service,
+			entry->type == LAUNCHER_RESULT_DIRECTORY
+				? LAUNCHER_RECENT_DIRECTORY
+				: LAUNCHER_RECENT_FILE,
+			entry->text);
 		*out_payload = launcher_strdup(entry->text);
 		return *out_payload != NULL ? 1 : -1;
 	case LAUNCHER_RESULT_CALCULATOR:

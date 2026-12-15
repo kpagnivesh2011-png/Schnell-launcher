@@ -73,7 +73,7 @@ MATCHER_OBJECTS := $(BUILD_DIR)/search/matcher_fzy.o $(VENDOR_OBJECTS)
 ENGINE_OBJECTS := $(BUILD_DIR)/search/engine.o $(BUILD_DIR)/search/ranking.o
 INDEXER_OBJECTS := $(BUILD_DIR)/indexer/scanner.o $(BUILD_DIR)/indexer/ignore.o \
 	$(BUILD_DIR)/indexer/database.o $(BUILD_DIR)/indexer/watcher.o \
-	$(BUILD_DIR)/indexer/index_system.o
+	$(BUILD_DIR)/indexer/index_system.o $(BUILD_DIR)/indexer/recent_history.o
 APPLICATIONS_OBJECTS := $(BUILD_DIR)/applications/desktop_entry.o \
 	$(BUILD_DIR)/applications/discovery.o \
 	$(BUILD_DIR)/applications/application_index.o \
@@ -97,7 +97,7 @@ TEST_PROGRAMS := test_config test_memory test_array test_strbuf \
 	test_string_util test_logging test_time test_matcher test_search \
 	test_ranking test_indexer test_database test_watcher test_index_system \
 	test_applications test_calculator test_web test_dictionary test_ipc \
-	test_instance
+	test_instance test_window_state test_recent_history test_recent
 TEST_BINS := $(addprefix $(BUILD_DIR)/,$(TEST_PROGRAMS))
 TEST_DEPS := $(addprefix $(BUILD_DIR)/,$(addsuffix .d,$(TEST_PROGRAMS)))
 

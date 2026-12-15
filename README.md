@@ -96,6 +96,19 @@ Open Schnell and start typing. The first result is pre-selected.
 Launching it again while it is already open just focuses the
 existing window (query untouched) instead of opening another.
 
+With an empty query, Schnell shows your recent activity instead:
+the applications you launched and files/directories you opened
+through Schnell, most recent first (deduplicated; reopening an
+item moves it to the top). It is recorded only after a successful
+activation, persisted by the daemon, and typing switches straight
+back to normal search results; clearing the query brings recents
+back. With no history yet, the empty state is unchanged.
+
+The window can be dragged with the mouse by the thin strip with
+three dots at the very top; the position is remembered across
+launches and always clamped fully on screen. Everything else
+keeps its behaviour (typing, row clicks, wheel).
+
 | You type | You get |
 | --- | --- |
 | `firefox`, `term` | Matching applications (name, keywords, executable, aliases) |
@@ -143,6 +156,7 @@ that the auto-started daemon inherits:
 | `--app-dir` | n/a | XDG-style data directory to discover applications from (`<dir>/applications`) |
 | `--socket` | `LAUNCHER_SOCK` | IPC socket path (set it for both client and daemon) |
 | n/a | `LAUNCHER_DAEMON_BIN` | Client override for the `schnelld` binary to auto-start |
+| n/a | `LAUNCHER_UI_STATE` | Window-position state file (default `$XDG_CONFIG_HOME/launcher/ui-state`) |
 
 <!-- TODO: document where users configure aliases, exclude patterns and
      symlink-following, which the architecture doc describes at the library level. -->

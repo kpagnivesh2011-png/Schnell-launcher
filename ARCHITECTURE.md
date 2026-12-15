@@ -30,15 +30,17 @@ include/launcher/   public headers (config.h constants; common/memory/array/
                     strbuf/string_util/logging/time_util for src/common/;
                     matcher.h for the fzy-backed matcher)
 src/common/         foundational utilities (memory.c, array.c, strbuf.c,
-                    string_util.c, logging.c, time_util.c) and the shared
-                    IPC framing codec (ipc_frame.c)
+                    string_util.c, logging.c, time_util.c), the shared
+                    IPC framing codec (ipc_frame.c), and window_state.c
+                    (persisted window position + drag arithmetic)
 src/search/         matcher_fzy.c (fzy wrapper), engine.c (async worker,
                     generation/cancellation, top-K), ranking.c (weights,
                     bounded usage score)
 src/indexer/        scanner.c (traversal, parallel workers, async job),
                     ignore.c (.gitignore/.ignore rules), database.c
                     (SQLite storage), watcher.c (inotify updates),
-                    index_system.c (coordinated lifecycle)
+                    index_system.c (coordinated lifecycle),
+                    recent_history.c (MRU store, own SQLite file)
 src/applications/   desktop_entry.c (spec parser), discovery.c (XDG
                     precedence/filtering), application_index.c (records,
                     engine registration), launch.c (field expansion +
@@ -331,6 +333,20 @@ Activation is dispatched **on the daemon** against its own cached last-results:
 Stale or unknown activations get an ERROR reply. The URL is never part of a
 shell string, and nothing is opened while typing.
 
+Recent activity (`launcher/recent_history.h`, `src/indexer/recent_history.c`)
+is daemon-side and deliberately outside the search engine: successful NORMAL
+activations of applications/files/directories (plus successful secondary
+*application* launches; secondary file activation opens the containing folder,
+not the file) upsert `(kind, key=desktop-id|path)` into a small separate
+SQLite store (`<db>.recent`, pruned to 50, corrupt files backed up and
+recreated — the file-index schema is untouched) and move the entry to the
+front of an in-memory MRU mirror loaded at startup. An exact empty query
+bypasses the engine in `poll_results` and serves up to 8 recents through the
+normal RESULTS cache/encoding (so ACTIVATE and stale-generation checks work
+unchanged), resolving entries live (apps by desktop id, files by index
+lookup; gone entries are skipped). Non-empty queries, ranking, and the IPC
+wire format are untouched.
+
 ### Wire protocol (`launcher/ipc.h`, `src/common/ipc_frame.c`, `src/client/ipc_client.c`)
 
 `launcher/ipc.h` documents the exact frame layout. The protocol is:
@@ -377,7 +393,8 @@ normally.
 The whole interface is one compact rectangle (~600 logical px, clamped to the
 output; height grows with results up to 8 visible rows, then scrolls):
 
-- A text input on top (placeholder "Search applications, files, calculate…").
+- A 12px drag strip on top (three grip dots; press-and-move drags the window).
+- A text input below it (placeholder "Search applications, files, calculate…").
 - Result rows underneath: a title plus a secondary line (generic name/comment
   for apps, parent path for files, the expression for the calculator, the Google
   prompt for web). The selected row is highlighted.
@@ -422,6 +439,32 @@ pipe together, and never blocks on the daemon. The surface is centred on an
 output (the first completed `wl_output`; core Wayland exposes no "focused
 output", so on multi-monitor setups this is the first output). It handles
 integer output scale, output removal, and resize via layer-shell configure events.
+
+Dragging uses only the existing TOP|LEFT layer anchor: the position is the
+pair of layer margins, clamped whole-window inside the output
+(`launcher_window_clamp_position`). Pointer motion during a drag (started
+only in the top strip, so text/row/wheel interaction is unaffected) recomputes
+margins from surface-local deltas with clamp-corrected expectations
+(`launcher_window_drag_offer/apply` in `src/common/window_state.c`, so the
+exact arithmetic is unit-tested headlessly) and commits — no redraw, no
+allocation. Positioning is absolute from the drag-begin origin
+(`pos = begin_pos + (latest_local − grab_local)`, clamped): measured on
+niri, surface-local pointer coords do **not** rebase when layer margins
+move the surface mid-drag — they stay relative to the drag-begin origin
+for the whole drag (locals fell ~77px in a capture where the applied
+position fell ~480px under delta-from-grab models, which accordingly
+either accelerate away from the cursor or, frame-coalesced, bunch up
+waiting for `wl_surface.frame` callbacks that margin-only commits don't
+fire). The absolute formula depends only on the newest coords, so it is
+applied once per input dispatch batch at input rate, timing-independent;
+on a compositor that does rebase locals it degrades to a bounded lag of
+roughly one frame's mouse movement rather than runaway acceleration.
+Release/leave flushes the newest coords synchronously.
+The final position is saved on drag release (and on destroy if a drag was
+interrupted) to `$LAUNCHER_UI_STATE` /
+`$XDG_CONFIG_HOME/launcher/ui-state` and restored at startup; with no saved
+position the centred default is unchanged, and a custom position is never
+recentred by resizes/output changes, only re-clamped into the output.
 
 ## CLI test interface (`tools/launcher_cli.c`)
 
